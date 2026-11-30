@@ -17,13 +17,12 @@ from lineage.reconstruction.encoding import (
     _ESTIMATED,
     _FORCED,
     _GENOTYPE,
-    _HOLDS,
     _ORIGIN,
     _Calls,
     _copies,
     _copies_of,
+    _dosage,
     _natural_key,
-    _pair,
     haplotypes,
 )
 from lineage.reconstruction.pedigree import Pedigree
@@ -284,16 +283,6 @@ def _match_positions(
         panel, block.loci.pos, assume_unique=True, return_indices=True
     )
     return panel_rows, call_rows
-
-
-def _dosage(allowed: npt.NDArray[np.uint32]) -> _Bytes:
-    """Find the minimum count of each base across allowed genotypes at each site."""
-    dosage = np.empty((len(_BASES), len(allowed)), dtype=np.int8)
-    for base in range(len(_BASES)):
-        carries = _HOLDS[0][base] | _HOLDS[1][base]
-        dose = (allowed & carries) == allowed
-        dosage[base] = dose.astype(np.int8) + (allowed == _pair(base, base))
-    return dosage
 
 
 def _truth_dosage(target: Haplotypes) -> _Bytes:

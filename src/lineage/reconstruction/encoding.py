@@ -62,6 +62,11 @@ _HOLDS: Final = tuple(
     for copy in range(2)
 )
 
+#: For each base, every pair that carries it on either copy.
+_CARRIES: Final = tuple(
+    _HOLDS[0][base] | _HOLDS[1][base] for base in range(len(_BASES))
+)
+
 _MISSING: Final = 0
 _OBSERVED: Final = 1
 _FORCED: Final = 2
@@ -174,6 +179,12 @@ class _Calls:
         return (type(self), (self.loci, self.allowed, self.phase_set, self.kinds))
 
 
+class _DerivedCalls(_Calls):
+    """A block produced by family inference."""
+
+    __slots__ = ()
+
+
 def _integers(value: object, label: str, shape: tuple[int, ...]) -> _Ints:
     """Return `value` as an integer array of `shape`, without copying it."""
     if _grch37.holds_bool(value):
@@ -281,6 +292,15 @@ def _check_origins(sets: npt.NDArray[np.int32], kinds: npt.NDArray[np.uint8]) ->
             f"Origin must be known at every locus of a phase set or at none; loci {i} "
             f"and {j} of phase set {sets[i]} differ"
         )
+
+
+def _dosage(allowed: npt.NDArray[np.uint32]) -> npt.NDArray[np.int8]:
+    """Find the minimum count of each base across allowed genotypes at each site."""
+    dosage = np.empty((len(_BASES), len(allowed)), dtype=np.int8)
+    for base, carries in enumerate(_CARRIES):
+        dose = (allowed & carries) == allowed
+        dosage[base] = dose.astype(np.int8) + (allowed == _pair(base, base))
+    return dosage
 
 
 def haplotypes(calls: _Calls) -> Haplotypes:
@@ -959,4 +979,5 @@ def _placed(loci: Loci, copies: int, calls: _Calls | None) -> _Calls:
         allowed[at] = calls.allowed
         phase_set[at] = calls.phase_set
         kinds[at] = calls.kinds
-    return _Calls(loci, allowed, phase_set, kinds)
+    block_type = _DerivedCalls if isinstance(calls, _DerivedCalls) else _Calls
+    return block_type(loci, allowed, phase_set, kinds)
