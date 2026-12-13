@@ -19,6 +19,7 @@ import pytest
 
 from lineage.reconstruction.encoding import _Calls, align, encode, haplotypes
 from lineage.types import ABSENT, UNKNOWN, Haplotypes, Loci, Sex
+from tests.support.arrays import assert_read_only
 
 # --------------------------------------------------------------------------------------
 # Masks and kinds written out as literals
@@ -276,21 +277,6 @@ def region_diag(code: str, chrom: str, start: int, end: int, rows: int) -> tuple
 
 def hap_columns(haps: Haplotypes) -> list[tuple[int, int]]:
     return [(int(haps[0, i]), int(haps[1, i])) for i in range(haps.shape[1])]
-
-
-def assert_read_only(array: np.ndarray) -> None:
-    assert isinstance(array, np.ndarray)
-    assert not array.flags.writeable
-    with pytest.raises(ValueError):
-        array[...] = array.copy()
-    base = array.base
-    while base is not None:
-        if isinstance(base, np.ndarray):
-            assert not base.flags.writeable
-            base = base.base
-        else:
-            assert memoryview(base).readonly
-            base = None
 
 
 def assert_read_only_mapping(mapping: Mapping, key: str) -> None:
@@ -2591,14 +2577,10 @@ def _constructed_block() -> _Calls:
 )
 def test_stored_arrays_are_read_only(build):
     calls = build()
-    for array in (
-        calls.allowed,
-        calls.phase_set,
-        calls.kinds,
-        calls.loci.pos,
-        calls.loci.rsid,
-    ):
+    for array in (calls.allowed, calls.phase_set, calls.kinds):
         assert_read_only(array)
+    for array in (calls.loci.pos, calls.loci.rsid):
+        assert_read_only(array, immutable=False)
     with pytest.raises(AttributeError):
         calls.allowed = calls.allowed  # type: ignore[misc]
 

@@ -12,7 +12,7 @@ import numpy.typing as npt
 import pandas as pd
 
 from lineage import _grch37
-from lineage.types import ABSENT, UNKNOWN, Haplotypes, Loci, Sex
+from lineage.types import ABSENT, UNKNOWN, Haplotypes, Loci, Sex, _readonly
 
 _Bools: TypeAlias = npt.NDArray[np.bool_]
 _Indices: TypeAlias = npt.NDArray[np.intp]
@@ -168,12 +168,10 @@ class _Calls:
             codes, (checked_allowed == _UNRESTRICTED[copies], checked_sets == -1)
         )
         _check_origins(checked_sets, checked_kinds)
-        for array in (checked_allowed, checked_sets, checked_kinds):
-            array.setflags(write=False)
         object.__setattr__(self, "loci", loci)
-        object.__setattr__(self, "allowed", checked_allowed)
-        object.__setattr__(self, "phase_set", checked_sets)
-        object.__setattr__(self, "kinds", checked_kinds)
+        object.__setattr__(self, "allowed", _readonly(checked_allowed))
+        object.__setattr__(self, "phase_set", _readonly(checked_sets))
+        object.__setattr__(self, "kinds", _readonly(checked_kinds))
 
     def __reduce__(self) -> tuple[type[Self], _Fields]:
         return (type(self), (self.loci, self.allowed, self.phase_set, self.kinds))
@@ -183,6 +181,11 @@ class _DerivedCalls(_Calls):
     """A block produced by family inference."""
 
     __slots__ = ()
+
+
+def _has_inferred_kinds(kinds: npt.NDArray[np.uint8]) -> bool:
+    """Return True if any attribute was forced or estimated."""
+    return bool((kinds == _FORCED).any() or (kinds == _ESTIMATED).any())
 
 
 def _integers(value: object, label: str, shape: tuple[int, ...]) -> _Ints:
@@ -200,7 +203,7 @@ def _integers(value: object, label: str, shape: tuple[int, ...]) -> _Ints:
 
 
 def _reject(invalid: _Bools, values: npt.NDArray[Any], message: str) -> None:
-    """Raise a ValueError naming the first locus of a block that is invalid, if any."""
+    """Report the first invalid locus and its value."""
     if invalid.ndim > 1:
         invalid = invalid.any(axis=tuple(range(1, invalid.ndim)))
     if invalid.any():
@@ -209,13 +212,13 @@ def _reject(invalid: _Bools, values: npt.NDArray[Any], message: str) -> None:
 
 
 def _check_masks(masks: _Ints, chrom: str) -> tuple[_Masks, int]:
-    """Return a block's masks as a new uint32 array, and the copies they are for."""
+    """Return validated uint32 masks and their copy count."""
     _reject(
         (masks < 1) | (masks > _ALL_BITS),
         masks,
         "Each mask in allowed must be non-zero and use only bits 0 to 24",
     )
-    checked = masks.astype(np.uint32)
+    checked = masks.astype(np.uint32, copy=False)
     _reject(
         (checked & _NO_COPY_0) != 0,
         masks,
@@ -243,16 +246,15 @@ def _copies_of(masks: _Masks) -> _Indices:
 
 
 def _check_phase_sets(sets: _Ints, copies: int) -> npt.NDArray[np.int32]:
-    """Return a block's phase sets as a new int32 array."""
+    """Return validated phase sets as int32."""
     _reject(
         (sets < -1) | (sets > _MAX_PHASE_SET),
         sets,
         f"Each phase_set must be -1 or a number from 0 to {_MAX_PHASE_SET:,}",
     )
-    checked = sets.astype(np.int32)
     if copies == 1:
-        _reject(checked != -1, sets, "One copy has no phase; phase_set must be -1")
-    return checked
+        _reject(sets != -1, sets, "One copy has no phase; phase_set must be -1")
+    return sets.astype(np.int32, copy=False)
 
 
 def _check_kinds(codes: _Ints, missing: tuple[_Bools, _Bools]) -> npt.NDArray[np.uint8]:
@@ -262,7 +264,7 @@ def _check_kinds(codes: _Ints, missing: tuple[_Bools, _Bools]) -> npt.NDArray[np
         codes,
         f"Each kind must be a code from {_MISSING} to {_ASSERTED}",
     )
-    checked = codes.astype(np.uint8)
+    checked = codes.astype(np.uint8, copy=False)
     for column, (attribute, admitted) in enumerate(_ATTRIBUTES):
         _reject(
             ~np.isin(checked[:, column], admitted),
