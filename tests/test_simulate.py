@@ -17,6 +17,7 @@ from lineage.reconstruction.simulate import (
     synthetic_panel,
 )
 from lineage.types import ABSENT, UNKNOWN, Loci, Sex
+from tests.support.arrays import assert_read_only
 from tests.support.pedigrees import collateral, connected, maternal, nuclear
 
 
@@ -291,12 +292,7 @@ def test_frozen_results(map_and_panel):
         result.observations["C1"]["1"].calls,
         result.observations["C1"]["1"].assayed,
     ):
-        while isinstance(buffer, np.ndarray):
-            assert not buffer.flags.writeable
-            with pytest.raises(ValueError):
-                buffer.setflags(write=True)
-            buffer = buffer.base
-        assert isinstance(buffer, bytes)
+        assert_read_only(buffer)
     for mapping in (
         panel,
         result.panel,

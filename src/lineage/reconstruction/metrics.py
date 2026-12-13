@@ -26,8 +26,8 @@ from lineage.reconstruction.encoding import (
     haplotypes,
 )
 from lineage.reconstruction.pedigree import Pedigree
-from lineage.reconstruction.simulate import _readonly, _SimulatedArrays
-from lineage.types import UNKNOWN, Haplotypes
+from lineage.reconstruction.simulate import _SimulatedArrays
+from lineage.types import UNKNOWN, Haplotypes, _readonly
 
 _Blocks: TypeAlias = Mapping[str, Mapping[str, _Calls]]
 _Indices: TypeAlias = npt.NDArray[np.intp]

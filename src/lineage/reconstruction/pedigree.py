@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import graphlib
 import unicodedata
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Self, TypeAlias
+from typing import Self, TypeAlias, TypeVar
 
 from lineage.exceptions import PedigreeError
 from lineage.types import Sex
 
 __all__ = ["Pedigree", "Person"]
 
+_Node = TypeVar("_Node")
 _Record: TypeAlias = tuple[str, Sex, str | None, str | None]
 
 _MAX_NAMES_SHOWN = 50
@@ -385,6 +386,27 @@ def _checked_parents(person: Person, by_name: Mapping[str, Person]) -> list[str]
     return parents
 
 
+def _tested_names(pedigree: Pedigree, tested: Collection[str]) -> set[str]:
+    """Validate the tested names and return them as a set."""
+    if isinstance(tested, str) or not isinstance(tested, Collection):
+        raise TypeError(
+            "tested must be a collection of str; use (name,) for one person"
+        )
+    selected: set[str] = set()
+    for name in tested:
+        if not isinstance(name, str):
+            raise TypeError("tested must contain str names")
+        try:
+            pedigree[name]
+        except KeyError as error:
+            raise ValueError(error.args[0]) from None
+        if name in selected:
+            known = _known_names(pedigree.names)
+            raise ValueError(f"Tested person {name!r} is repeated; {known}")
+        selected.add(name)
+    return selected
+
+
 def _known_names(names: Iterable[str]) -> str:
     """List the names in a pedigree, sorted case-sensitively, for an error message."""
     shown = sorted(names)
@@ -405,12 +427,21 @@ def _parents_first(sorter: graphlib.TopologicalSorter[str]) -> tuple[str, ...]:
         If the parent links form a cycle.
     """
     try:
-        sorter.prepare()
+        return _topological_order(sorter, key=lambda name: name)
     except graphlib.CycleError as error:
         raise PedigreeError(_describe_cycle(error.args[1])) from None
-    order: list[str] = []
+
+
+def _topological_order(
+    sorter: graphlib.TopologicalSorter[_Node],
+    *,
+    key: Callable[[_Node], str | tuple[str, str]],
+) -> tuple[_Node, ...]:
+    """Place parents before children, sorting each ready group by key."""
+    sorter.prepare()
+    order: list[_Node] = []
     while sorter.is_active():
-        group = sorted(sorter.get_ready())
+        group = sorted(sorter.get_ready(), key=key)
         order.extend(group)
         sorter.done(*group)
     return tuple(order)

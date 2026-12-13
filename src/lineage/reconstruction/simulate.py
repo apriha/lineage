@@ -7,15 +7,16 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from types import MappingProxyType
-from typing import Literal, TypeAlias, TypeVar
+from typing import Literal, TypeAlias
 
 import numpy as np
 import numpy.typing as npt
 
 from lineage import _grch37
 from lineage.maps import GeneticMap
-from lineage.reconstruction.pedigree import Pedigree, _known_names
-from lineage.types import ABSENT, UNKNOWN, Haplotypes, Loci, Sex
+from lineage.reconstruction._validation import _integer
+from lineage.reconstruction.pedigree import Pedigree, _tested_names
+from lineage.types import ABSENT, UNKNOWN, Haplotypes, Loci, Sex, _readonly
 
 __all__ = ["Observation", "Panel", "simulate_pedigree", "synthetic_panel"]
 
@@ -23,13 +24,8 @@ _Bytes: TypeAlias = npt.NDArray[np.int8]
 _Floats: TypeAlias = npt.NDArray[np.float64]
 _Bools: TypeAlias = npt.NDArray[np.bool_]
 _Model: TypeAlias = Literal["independent", "correlated"]
-_Scalar = TypeVar("_Scalar", bound=np.generic)
 _STRETCH = 256
 _TEMPLATES = 12
-
-
-def _readonly(array: npt.NDArray[_Scalar]) -> npt.NDArray[_Scalar]:
-    return np.frombuffer(array.tobytes(), dtype=array.dtype).reshape(array.shape)
 
 
 def _probabilities(value: object, label: str) -> _Floats:
@@ -135,15 +131,6 @@ class _SimulatedArrays:
     transmissions: Mapping[tuple[str, str], Mapping[str, _Bytes]]
     observations: Mapping[str, Mapping[str, _ObservedCalls]]
     parameters: Mapping[str, object]
-
-
-def _integer(value: object, label: str, minimum: int) -> int:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-        raise TypeError(f"{label} must be an integer")
-    checked = int(value)
-    if checked < minimum:
-        raise ValueError(f"{label} must be at least {minimum}")
-    return checked
 
 
 def _seed(seed: int | None) -> int:
@@ -264,28 +251,6 @@ def synthetic_panel(
             frequency,
         )
     return MappingProxyType(result)
-
-
-def _select_tested(
-    pedigree: Pedigree, tested: Collection[str] | None
-) -> tuple[str, ...]:
-    if tested is None:
-        return pedigree.names
-    if isinstance(tested, str) or not isinstance(tested, Collection):
-        raise TypeError("tested must be a collection of str")
-    selected: set[str] = set()
-    for name in tested:
-        if not isinstance(name, str):
-            raise TypeError("tested must contain str names")
-        try:
-            pedigree[name]
-        except KeyError as error:
-            raise ValueError(error.args[0]) from None
-        if name in selected:
-            known = _known_names(pedigree.names)
-            raise ValueError(f"Tested person {name!r} is repeated; {known}")
-        selected.add(name)
-    return tuple(name for name in pedigree.names if name in selected)
 
 
 def _settings(
@@ -477,7 +442,10 @@ def simulate_pedigree(
     if founders not in ("independent", "correlated"):
         raise ValueError("founders must be 'independent' or 'correlated'")
 
-    selected = _select_tested(pedigree, tested)
+    selected = pedigree.names
+    if tested is not None:
+        names = _tested_names(pedigree, tested)
+        selected = tuple(name for name in selected if name in names)
     settings = _settings(pedigree, observation)
     panel = _panels(panel, genetic_map)
     run_seed = _seed(seed)

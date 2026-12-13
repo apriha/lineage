@@ -12,7 +12,6 @@ from lineage.reconstruction.encoding import (
     _ASSERTED,
     _BASES,
     _CARRIES,
-    _ESTIMATED,
     _FORCED,
     _GENOTYPE,
     _HOLDS,
@@ -26,6 +25,7 @@ from lineage.reconstruction.encoding import (
     _copies_of,
     _DerivedCalls,
     _dosage,
+    _has_inferred_kinds,
     _Masks,
     _pair,
 )
@@ -87,10 +87,7 @@ def transmit(
             raise ValueError(
                 f"The {role} must have {expected} copies in region {region}"
             )
-        if (
-            isinstance(calls, _DerivedCalls)
-            or np.isin(calls.kinds, (_FORCED, _ESTIMATED)).any()
-        ):
+        if isinstance(calls, _DerivedCalls) or _has_inferred_kinds(calls.kinds):
             raise ValueError(f"The {role} has inferred evidence")
 
     raw_transposed = _transpose(child.allowed) if copies == 2 else child.allowed
@@ -139,6 +136,11 @@ def _transpose(allowed: _Masks) -> _Masks:
                 np.uint32
             )
     return transposed
+
+
+def _unordered(allowed: _Masks) -> _Masks:
+    """Include both copy orders for every allowed diploid pair."""
+    return allowed | _transpose(allowed)
 
 
 def _transmissible(parent: _Calls | None, base: int) -> _Bools | bool:
@@ -215,4 +217,4 @@ def _keep_assertions(
     numbers[np.argsort(first)] = np.arange(1, len(first) + 1, dtype=np.int32)
     sets[kept] = numbers[groups]
     kinds[kept, _PHASE] = _ASSERTED
-    allowed[kept] = (allowed[kept] | _transpose(allowed[kept])) & child.allowed[kept]
+    allowed[kept] = _unordered(allowed[kept]) & child.allowed[kept]

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final, Self, TypeAlias
+from typing import Final, Self, TypeAlias, TypeVar
 
 import numpy as np
 import numpy.typing as npt
@@ -15,6 +15,7 @@ __all__ = ["ABSENT", "UNKNOWN", "Haplotypes", "Loci", "Sex"]
 
 _UInt32s: TypeAlias = npt.NDArray[np.uint32]
 _Objects: TypeAlias = npt.NDArray[np.object_]
+_Scalar = TypeVar("_Scalar", bound=np.generic)
 
 #: The allele of each of a chromosome's two copies at each locus, shape (2, n): 0 to 3
 #: for A, C, G and T, or :data:`UNKNOWN` or :data:`ABSENT`.
@@ -25,6 +26,11 @@ UNKNOWN: Final = -1
 
 #: There is no such copy, as for the second X of a male.
 ABSENT: Final = -2
+
+
+def _readonly(array: npt.NDArray[_Scalar]) -> npt.NDArray[_Scalar]:
+    """Copy a numeric array into immutable bytes while preserving its shape and dtype."""
+    return np.frombuffer(array.tobytes(), dtype=array.dtype).reshape(array.shape)
 
 
 class Sex(StrEnum):
