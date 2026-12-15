@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Final
 
 import numpy as np
+import numpy.typing as npt
 
 from lineage.reconstruction._validation import _integer
 from lineage.reconstruction.encoding import (
@@ -75,6 +76,17 @@ class _EdgeBudget:
         self.remaining -= count
 
 
+def _forced_result_bytes(unit: Unit, loci: int, *, include_trios: bool) -> int:
+    """Reserve the retained masks and the maximum number of trio flag arrays."""
+    row_bytes = 4 * len(unit.people) + 2
+    if include_trios:
+        row_bytes += sum(
+            mother is not None and father is not None
+            for mother, father in unit.parents.values()
+        )
+    return row_bytes * loci
+
+
 def _block_size(people: int, loci: int, budget: int, *, result_bytes: int) -> int:
     """Choose how many loci fit alongside the result and fixed workspace."""
     # Search can retain one mask row per depth. Include Python and NumPy overhead.
@@ -90,20 +102,30 @@ def _block_size(people: int, loci: int, budget: int, *, result_bytes: int) -> in
     return min(loci, _BLOCK, max_loci)
 
 
-def _check_evidence(unit: Unit, evidence: Mapping[str, _Calls], loci: Loci) -> None:
-    """Check who supplied each call block and whether it fits the unit's axis."""
-    locus_count = len(loci.pos)
-    for name, calls in evidence.items():
+def _raw_calls(name: str, calls: object, loci: Loci | None) -> _Calls:
+    """Validate a raw block's type and optional axis before reading its arrays."""
+    if not isinstance(calls, _Calls):
+        raise TypeError(f"Evidence for {name!r} must be a _Calls block")
+    if loci is not None and calls.loci is not loci:
+        raise ValueError(f"Evidence for {name!r} must share the supplied Loci axis")
+    if isinstance(calls, _DerivedCalls):
+        raise TypeError(f"Evidence for {name!r} is derived")
+    return calls
+
+
+def _check_evidence(
+    unit: Unit, evidence: Mapping[str, _Calls], loci: Loci | None
+) -> Loci | None:
+    """Check the supplied calls and return their shared axis, if any."""
+    for name, block in evidence.items():
         if name not in unit.tested:
             raise ValueError(
                 f"Evidence for {name!r} is outside the unit's tested people"
             )
-        if not isinstance(calls, _Calls):
-            raise TypeError(f"Evidence for {name!r} must be a _Calls block")
-        if calls.loci is not loci:
-            raise ValueError(f"Evidence for {name!r} must share the supplied Loci axis")
-        if isinstance(calls, _DerivedCalls):
-            raise TypeError(f"Evidence for {name!r} is derived")
+        calls = _raw_calls(name, block, loci)
+        if loci is None:
+            loci = calls.loci
+        locus_count = len(loci.pos)
         if (
             calls.allowed.shape != (locus_count,)
             or calls.allowed.dtype != np.uint32
@@ -113,6 +135,13 @@ def _check_evidence(unit: Unit, evidence: Mapping[str, _Calls], loci: Loci) -> N
             or calls.kinds.dtype != np.uint8
         ):
             raise ValueError(f"Evidence for {name!r} has malformed call arrays")
+    return loci
+
+
+def _check_raw_kinds(name: str, kinds: npt.NDArray[np.uint8]) -> None:
+    """Reject inferred evidence attributes in the supplied locus span."""
+    if _has_inferred_kinds(kinds):
+        raise ValueError(f"Evidence for {name!r} contains inferred calls")
 
 
 def _has_observations(evidence: Mapping[str, _Calls], budget: int) -> bool:
@@ -123,8 +152,7 @@ def _has_observations(evidence: Mapping[str, _Calls], budget: int) -> bool:
     for name, calls in evidence.items():
         for start in range(0, len(calls.allowed), block):
             block_slice = slice(start, start + block)
-            if _has_inferred_kinds(calls.kinds[block_slice]):
-                raise ValueError(f"Evidence for {name!r} contains inferred calls")
+            _check_raw_kinds(name, calls.kinds[block_slice])
             if not has_observations:
                 masks = calls.allowed[block_slice]
                 if (masks != _TWO_ANY).any():
@@ -351,7 +379,7 @@ def project_forced(
     try:
         _check_evidence(unit, evidence, loci)
         # Mutable buffers coexist with their immutable copies when the result is built.
-        output_bytes = 2 * (4 * person_count + 2) * locus_count
+        output_bytes = 2 * _forced_result_bytes(unit, locus_count, include_trios=False)
         needed = output_bytes + 4096
         if budget < needed:
             raise ProjectionResourceLimit(
@@ -359,16 +387,12 @@ def project_forced(
             )
         block = None
         if _has_observations(evidence, budget):
-            # Reserve a flag array for every actual trio before indexing transmissions.
-            trio_count = sum(
-                mother is not None and father is not None
-                for mother, father in unit.parents.values()
-            )
             block = _block_size(
                 person_count,
                 locus_count,
                 budget,
-                result_bytes=output_bytes + 2 * trio_count * locus_count,
+                result_bytes=2
+                * _forced_result_bytes(unit, locus_count, include_trios=True),
             )
         return _solve_unit(unit, evidence, loci, block, edge_budget)
     except ProjectionResourceLimit:

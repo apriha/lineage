@@ -12,16 +12,16 @@ from lineage.reconstruction.encoding import _Calls, _DerivedCalls
 from lineage.reconstruction.pedigree import Pedigree, Person
 from lineage.reconstruction.units import count_states, plan_units
 from lineage.types import Loci, Sex
+from tests.support.calls import BASES, call_block
 from tests.support.pedigrees import collateral, connected, maternal, nuclear
 
-_BASES = "ACGT"
-_PAIRS = tuple(product(_BASES, repeat=2))
+_PAIRS = tuple(product(BASES, repeat=2))
 _BUDGET = 32 * 1024 * 1024
 
 
 def _bit(pair):
     a, b = pair
-    return 1 << (5 * _BASES.index(a) + _BASES.index(b))
+    return 1 << (5 * BASES.index(a) + BASES.index(b))
 
 
 def _mask(*pairs):
@@ -31,15 +31,7 @@ def _mask(*pairs):
 _ANY = sum(map(_bit, _PAIRS))
 
 
-def _domain(call, *, phased=False):
-    if phased:
-        return tuple(
-            pair
-            for pair in _PAIRS
-            if all(
-                base in (".", allele) for base, allele in zip(call, pair, strict=True)
-            )
-        )
+def _domain(call):
     return tuple(
         pair
         for pair in _PAIRS
@@ -47,26 +39,8 @@ def _domain(call, *, phased=False):
     )
 
 
-def _block(loci, calls, *, phased=False):
-    return _Calls(
-        loci,
-        np.array(
-            [sum(map(_bit, _domain(call, phased=phased))) for call in calls],
-            dtype=np.uint32,
-        ),
-        np.array([7 if phased and call != ".." else -1 for call in calls], np.int32),
-        np.array(
-            [
-                [int(call != ".."), 4 if phased and call != ".." else 0, 0]
-                for call in calls
-            ],
-            dtype=np.uint8,
-        ),
-    )
-
-
 def _evidence(loci, calls):
-    return {name: _block(loci, values) for name, values in calls.items()}
+    return {name: call_block(loci, values) for name, values in calls.items()}
 
 
 def _loci(n):
@@ -291,29 +265,29 @@ def test_family_state_counts(fixture, cap, expected, cuts):
 def test_equal_benefit_prefers_name_and_explicit_cuts_keep_order():
     pedigree = Pedigree(
         [
-            Person("Gina", "Female"),
-            Person("Gus", "Male"),
-            Person("Bea", "Female", "Gina", "Gus"),
-            Person("Ada", "Female", "Gina", "Gus"),
-            Person("Carl", "Male"),
-            Person("Dan", "Male"),
-            Person("Rae", "Female", "Bea", "Carl"),
-            Person("Sol", "Male", "Ada", "Dan"),
+            Person("G1", "Female"),
+            Person("G2", "Male"),
+            Person("M2", "Female", "G1", "G2"),
+            Person("M1", "Female", "G1", "G2"),
+            Person("F2", "Male"),
+            Person("F1", "Male"),
+            Person("C2", "Female", "M2", "F2"),
+            Person("C1", "Male", "M1", "F1"),
         ]
     )
-    tested = ("Bea", "Ada", "Rae", "Sol")
+    tested = ("M2", "M1", "C2", "C1")
     # Cutting either branch detaches a trio with one state and leaves eight states.
-    for name in ("Ada", "Bea"):
+    for name in ("M1", "M2"):
         explicit = plan_units(pedigree, tested, max_states=16, cut_at=(name,))
         assert sorted(unit.states for unit in explicit.units) == [1, 8]
         assert explicit.requested_cuts == (name,)
         assert explicit.automatic_cuts == ()
     auto = plan_units(pedigree, tested, max_states=8)
-    assert auto.automatic_cuts == ("Ada",)
+    assert auto.automatic_cuts == ("M1",)
     assert sorted(unit.states for unit in auto.units) == [1, 8]
 
-    explicit = plan_units(pedigree, tested, max_states=16, cut_at=("Bea", "Ada"))
-    assert explicit.requested_cuts == ("Bea", "Ada")
+    explicit = plan_units(pedigree, tested, max_states=16, cut_at=("M2", "M1"))
+    assert explicit.requested_cuts == ("M2", "M1")
     assert explicit.automatic_cuts == ()
     assert sorted(unit.states for unit in explicit.units) == [1, 1, 4]
     _assert_edges(pedigree, explicit)
@@ -338,24 +312,24 @@ def test_invalid_requested_cut_names_person(fixture, cut, bad_name):
 def test_prunes_people_with_no_tested_descendant():
     pedigree = Pedigree(
         [
-            Person("Edda", "Female"),
-            Person("Eli", "Male"),
-            Person("Jo", "Female", "Edda", "Eli"),
-            Person("Ari", "Male"),
-            Person("Lio", "Female", "Jo", "Ari"),
-            Person("Beth", "Female"),
+            Person("G1", "Female"),
+            Person("G2", "Male"),
+            Person("M1", "Female", "G1", "G2"),
+            Person("F1", "Male"),
+            Person("C1", "Female", "M1", "F1"),
+            Person("C2", "Female"),
         ]
     )
     original = pedigree.people
-    plan = plan_units(pedigree, ("Jo",), max_states=1)
+    plan = plan_units(pedigree, ("M1",), max_states=1)
     (unit,) = plan.units
     _assert_layout(unit, 1)
-    assert set(unit.original.values()) == {"Edda", "Eli", "Jo"}
-    assert unit.tested == ("Jo",)
-    assert set(plan.no_tested_descendant) == {"Ari", "Beth", "Lio"}
+    assert set(unit.original.values()) == {"G1", "G2", "M1"}
+    assert unit.tested == ("M1",)
+    assert set(plan.no_tested_descendant) == {"F1", "C2", "C1"}
     assert pedigree.people == original
-    with pytest.raises(ValueError, match="Jo"):
-        plan_units(pedigree, ("Jo",), max_states=1, cut_at=("Jo",))
+    with pytest.raises(ValueError, match="M1"):
+        plan_units(pedigree, ("M1",), max_states=1, cut_at=("M1",))
 
 
 @pytest.mark.parametrize("invalid", [True, np.bool_(True), 0, -1, 1.0, "1"])
@@ -372,7 +346,7 @@ def test_two_observed_children_force_father_and_are_equivariant_under_base_relab
     pedigree, tested = nuclear(2)
     (unit,) = plan_units(pedigree, tested, max_states=4).units
     relabelings = tuple(
-        str.maketrans(_BASES, bases) for bases in map("".join, permutations(_BASES))
+        str.maketrans(BASES, bases) for bases in map("".join, permutations(BASES))
     )
     loci = _loci(len(relabelings))
     calls = {
@@ -440,7 +414,7 @@ def test_raw_phase_and_partial_order_do_not_constrain_transmission():
     }
     evidence = _evidence(loci, calls)
     unordered = _assert_oracle(unit, evidence, loci, pedigree, calls)
-    imported = _block(loci, ["GA", ".A", "C.", "GA"], phased=True)
+    imported = call_block(loci, ["G|A", ".|A", "C|.", "G|A"])
     evidence["C1"] = imported
     phased = _assert_oracle(unit, evidence, loci, pedigree, calls)
 
@@ -469,58 +443,58 @@ def test_raw_phase_and_partial_order_do_not_constrain_transmission():
 def test_incompatible_untested_parent_preserves_raw_masks_only_at_bad_locus():
     pedigree = Pedigree(
         [
-            Person("Gran", "Female"),
-            Person("Gramps", "Male"),
-            Person("Neri", "Female", "Gran", "Gramps"),
-            Person("Soren", "Male"),
-            Person("Ari", "Female", "Neri", "Soren"),
+            Person("G1", "Female"),
+            Person("G2", "Male"),
+            Person("M1", "Female", "G1", "G2"),
+            Person("F1", "Male"),
+            Person("C1", "Female", "M1", "F1"),
         ]
     )
     calls = {
-        "Gran": ["AA", "AA"],
-        "Gramps": ["AA", "AA"],
-        "Soren": ["GG", "GG"],
-        "Ari": ["GG", "AG"],
+        "G1": ["AA", "AA"],
+        "G2": ["AA", "AA"],
+        "F1": ["GG", "GG"],
+        "C1": ["GG", "AG"],
     }
     (unit,) = plan_units(pedigree, tuple(calls), max_states=1).units
     # Four edges and three transmitting founders. The only internal person is untested.
     _assert_layout(unit, 2)
     loci = _loci(2)
     result = _assert_oracle(unit, _evidence(loci, calls), loci, pedigree, calls)
-    # Neri must receive two As, so cannot give the G required at the first locus.
-    # Each trio can still agree with the unobserved Neri when examined on its own.
+    # M1 must receive two As, so cannot give the G required at the first locus.
+    # Each trio can still agree with the unobserved M1 when examined on its own.
     assert_array_equal(result.contradiction, [True, False])
-    assert_array_equal(_row(result, "Neri"), [_ANY, _mask("AA")])
-    assert_array_equal(_row(result, "Ari"), [_mask("GG"), _mask("AG")])
+    assert_array_equal(_row(result, "M1"), [_ANY, _mask("AA")])
+    assert_array_equal(_row(result, "C1"), [_mask("GG"), _mask("AG")])
     assert result.trio_contradictions == {}
 
 
 def test_half_siblings_have_distinct_missing_parents():
     pedigree = Pedigree(
         [
-            Person("Mara", "Female"),
-            Person("Nico", "Male", mother="Mara"),
-            Person("Ona", "Female", mother="Mara"),
+            Person("M1", "Female"),
+            Person("C1", "Male", mother="M1"),
+            Person("C2", "Female", mother="M1"),
         ]
     )
-    calls = {"Mara": ["AA", "CC"], "Nico": ["AC", "CT"], "Ona": ["AG", "CG"]}
+    calls = {"M1": ["AA", "CC"], "C1": ["AC", "CT"], "C2": ["AG", "CG"]}
     (unit,) = plan_units(pedigree, tuple(calls), max_states=2).units
     # Four edges, including two distinct missing fathers, and three founders.
     _assert_layout(unit, 2)
-    nico_father = ("missing-father", "Nico")
-    ona_father = ("missing-father", "Ona")
-    for child, father in (("Nico", nico_father), ("Ona", ona_father)):
-        assert unit.parents[("person", child)] == (("person", "Mara"), father)
+    c1_father = ("missing-father", "C1")
+    c2_father = ("missing-father", "C2")
+    for child, father in (("C1", c1_father), ("C2", c2_father)):
+        assert unit.parents[("person", child)] == (("person", "M1"), father)
         assert unit.original[father] is None
     loci = _loci(2)
     result = _assert_oracle(unit, _evidence(loci, calls), loci, pedigree, calls)
-    # Nico's father carries C then T. Ona's father carries G at both loci.
+    # C1's father carries C then T. C2's father carries G at both loci.
     assert_array_equal(
-        result.allowed[result.people.index(nico_father)],
+        result.allowed[result.people.index(c1_father)],
         [sum(map(_bit, _domain("C."))), sum(map(_bit, _domain("T.")))],
     )
     assert_array_equal(
-        result.allowed[result.people.index(ona_father)],
+        result.allowed[result.people.index(c2_father)],
         [sum(map(_bit, _domain("G.")))] * 2,
     )
     assert not result.contradiction.any()
@@ -529,19 +503,19 @@ def test_half_siblings_have_distinct_missing_parents():
 def test_repeated_ancestor_is_shared_and_reconnecting_cut_is_illegal():
     pedigree = Pedigree(
         [
-            Person("Iona", "Female"),
-            Person("Orin", "Male"),
-            Person("Mira", "Female", "Iona", "Orin"),
-            Person("Theo", "Male", "Iona", "Orin"),
-            Person("Vera", "Female", "Mira", "Theo"),
+            Person("G1", "Female"),
+            Person("G2", "Male"),
+            Person("M1", "Female", "G1", "G2"),
+            Person("F1", "Male", "G1", "G2"),
+            Person("C1", "Female", "M1", "F1"),
         ]
     )
     calls = {
-        "Iona": ["..", "T.", "TT"],
-        "Orin": ["AA", "AA", "CC"],
-        "Mira": ["AC", "AC", ".."],
-        "Theo": ["AG", "AG", ".."],
-        "Vera": ["CG", "CG", "CC"],
+        "G1": ["..", "T.", "TT"],
+        "G2": ["AA", "AA", "CC"],
+        "M1": ["AC", "AC", ".."],
+        "F1": ["AG", "AG", ".."],
+        "C1": ["CG", "CG", "CC"],
     }
     tested = tuple(calls)
     plan = plan_units(pedigree, tested, max_states=1)
@@ -549,21 +523,21 @@ def test_repeated_ancestor_is_shared_and_reconnecting_cut_is_illegal():
     assert plan.automatic_cuts == ()
     _assert_layout(unit, 16)
     _assert_edges(pedigree, plan)
-    assert tuple(unit.original.values()).count("Iona") == 1
-    # Mira's parents still reach her child through Theo after a proposed split.
-    with pytest.raises(ValueError, match="Mira"):
-        plan_units(pedigree, tested, max_states=16, cut_at=("Mira",))
+    assert tuple(unit.original.values()).count("G1") == 1
+    # M1's parents still reach her child through F1 after a proposed split.
+    with pytest.raises(ValueError, match="M1"):
+        plan_units(pedigree, tested, max_states=16, cut_at=("M1",))
 
     loci = _loci(3)
     result = _assert_oracle(unit, _evidence(loci, calls), loci, pedigree, calls)
-    # Mira and Theo receive C and G from Iona, requiring both copies from her.
+    # M1 and F1 receive C and G from G1, requiring both copies from her.
     # Her observed T makes that impossible only at locus 1.
     assert_array_equal(
-        _row(result, "Iona"),
+        _row(result, "G1"),
         [_mask("CG", "GC"), sum(map(_bit, _domain("T."))), _mask("TT")],
     )
     assert_array_equal(
-        _row(result, "Vera"), [_mask("CG"), _mask("CG", "GC"), _mask("CC")]
+        _row(result, "C1"), [_mask("CG"), _mask("CG", "GC"), _mask("CC")]
     )
     assert_array_equal(result.contradiction, [False, True, False])
     assert result.trio_contradictions == {}
@@ -591,13 +565,15 @@ def test_rejects_untested_evidence_and_distinct_locus_axis():
     pedigree, tested = nuclear(1)
     (unit,) = plan_units(pedigree, tested, max_states=1).units
     loci = _loci(1)
-    for name in ("F1", "Outside"):
+    for name in ("F1", "Nobody"):
         with pytest.raises((TypeError, ValueError)):
-            project_forced(unit, {name: _block(loci, [".."])}, loci, max_bytes=_BUDGET)
+            project_forced(
+                unit, {name: call_block(loci, [".."])}, loci, max_bytes=_BUDGET
+            )
     separate_axis = _loci(1)
     with pytest.raises((TypeError, ValueError)):
         project_forced(
-            unit, {"M1": _block(separate_axis, ["AA"])}, loci, max_bytes=_BUDGET
+            unit, {"M1": call_block(separate_axis, ["AA"])}, loci, max_bytes=_BUDGET
         )
 
 

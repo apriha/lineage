@@ -16,8 +16,8 @@ from tests.support.pedigrees import nuclear
 
 @pytest.fixture
 def singleton() -> Unit:
-    pedigree = Pedigree([Person("M", "Female")])
-    (unit,) = plan_units(pedigree, ("M",), max_states=1).units
+    pedigree = Pedigree([Person("C1", "Female")])
+    (unit,) = plan_units(pedigree, ("C1",), max_states=1).units
     return unit
 
 
@@ -26,30 +26,30 @@ def test_family_constraints_detect_conflict_between_compatible_trios() -> None:
     # they must inherit both A and C from their father, one base per sibling.
     pedigree = Pedigree(
         [
-            Person("GM", "Female"),
-            Person("GF", "Male"),
-            Person("M", "Female", "GM", "GF"),
-            Person("F", "Male", "GM", "GF"),
-            Person("C", "Female", "M", "F"),
+            Person("G1", "Female"),
+            Person("G2", "Male"),
+            Person("M1", "Female", "G1", "G2"),
+            Person("F1", "Male", "G1", "G2"),
+            Person("C1", "Female", "M1", "F1"),
         ]
     )
-    (unit,) = plan_units(pedigree, ("GM", "GF", "C"), max_states=1).units
+    (unit,) = plan_units(pedigree, ("G1", "G2", "C1"), max_states=1).units
     loci = Loci("1", [10, 20])
     ac = _pair(0, 1) | _pair(1, 0)
     gg = _pair(2, 2)
     with_g = _CARRIES[2] & _TWO_ANY
     evidence = {
-        "GM": _Calls(loci, [gg, gg], [-1, -1], [[1, 0, 0], [1, 0, 0]]),
-        "GF": _Calls(loci, [with_g, _TWO_ANY], [-1, -1], [[1, 0, 0], [0, 0, 0]]),
-        "C": _Calls(loci, [ac, ac], [-1, -1], [[1, 0, 0], [1, 0, 0]]),
+        "G1": _Calls(loci, [gg, gg], [-1, -1], [[1, 0, 0], [1, 0, 0]]),
+        "G2": _Calls(loci, [with_g, _TWO_ANY], [-1, -1], [[1, 0, 0], [0, 0, 0]]),
+        "C1": _Calls(loci, [ac, ac], [-1, -1], [[1, 0, 0], [1, 0, 0]]),
     }
     result = project_forced(unit, evidence, loci, max_bytes=1024**2)
     np.testing.assert_array_equal(result.contradiction, [True, False])
     assert not result.trio_contradictions
     by_name = dict(zip(result.people, result.allowed, strict=True))
-    np.testing.assert_array_equal(by_name["person", "GF"], [with_g, ac])
+    np.testing.assert_array_equal(by_name["person", "G2"], [with_g, ac])
     np.testing.assert_array_equal(
-        by_name["person", "M"], [_TWO_ANY, _pair(2, 0) | _pair(2, 1)]
+        by_name["person", "M1"], [_TWO_ANY, _pair(2, 0) | _pair(2, 1)]
     )
 
     # Allow three scans of the six links so narrowing starts before the budget runs out.
@@ -60,8 +60,8 @@ def test_family_constraints_detect_conflict_between_compatible_trios() -> None:
     np.testing.assert_array_equal(limited.contradiction, [False, False])
     assert not limited.trio_contradictions
     raw = dict(zip(limited.people, limited.allowed, strict=True))
-    np.testing.assert_array_equal(raw["person", "M"], [_TWO_ANY, _TWO_ANY])
-    np.testing.assert_array_equal(raw["person", "C"], [ac, ac])
+    np.testing.assert_array_equal(raw["person", "M1"], [_TWO_ANY, _TWO_ANY])
+    np.testing.assert_array_equal(raw["person", "C1"], [ac, ac])
 
 
 def test_empty_locus_axis_respects_workspace_limit(singleton: Unit) -> None:
@@ -88,7 +88,7 @@ def test_invalid_evidence_is_reported_before_a_tiny_memory_budget(
     loci = Loci("1", [10])
     axis = Loci("1", [10]) if bad_field == "axis" else loci
     calls = _Calls(axis, [_pair(0, 0)], [-1], [[1, 0, 0]])
-    name = "Outside" if bad_field == "name" else "M"
+    name = "Nobody" if bad_field == "name" else "C1"
     with pytest.raises(error_type, match=match):
         project_forced(
             singleton,
@@ -118,14 +118,14 @@ def test_projection_reports_actual_allocation_failure(
 
 
 def test_tested_and_cut_people_must_be_names() -> None:
-    person = Person("M", "Female")
+    person = Person("C1", "Female")
     pedigree = Pedigree([person])
     with pytest.raises(TypeError, match="tested must contain str names"):
         plan_units(pedigree, (person,), max_states=1)
     with pytest.raises(TypeError, match="cut_at must contain str names"):
-        plan_units(pedigree, ("M",), max_states=1, cut_at=(person,))
-    with pytest.raises(ValueError, match="Tested person 'M' is repeated"):
-        plan_units(pedigree, ("M", "M"), max_states=1)
+        plan_units(pedigree, ("C1",), max_states=1, cut_at=(person,))
+    with pytest.raises(ValueError, match="Tested person 'C1' is repeated"):
+        plan_units(pedigree, ("C1", "C1"), max_states=1)
 
 
 @pytest.mark.parametrize("supplied", [False, True])
@@ -133,9 +133,9 @@ def test_no_observations_only_require_output_workspace(supplied: bool) -> None:
     children = tuple(f"C{i}" for i in range(3000))
     pedigree = Pedigree(
         [
-            Person("M", "Female"),
-            Person("F", "Male"),
-            *(Person(name, "Female", "M", "F") for name in children),
+            Person("M1", "Female"),
+            Person("F1", "Male"),
+            *(Person(name, "Female", "M1", "F1") for name in children),
         ]
     )
     plan = plan_units(pedigree, children, max_states=128)
@@ -235,39 +235,39 @@ def test_work_budget_requires_positive_integer(
 
 
 def test_bare_name_arguments_require_a_collection() -> None:
-    pedigree = Pedigree([Person("M", "Female")])
+    pedigree = Pedigree([Person("C1", "Female")])
     with pytest.raises(TypeError, match=r"tested.*use \(name,\)"):
-        plan_units(pedigree, "M", max_states=1)
+        plan_units(pedigree, "C1", max_states=1)
     with pytest.raises(TypeError, match=r"cut_at.*use \(name,\)"):
-        plan_units(pedigree, ("M",), max_states=1, cut_at="M")
+        plan_units(pedigree, ("C1",), max_states=1, cut_at="C1")
 
 
 def test_explicit_cut_projects_each_side_from_its_own_observations() -> None:
     pedigree = Pedigree(
         [
-            Person("GM", "Female"),
-            Person("GF", "Male"),
-            Person("M", "Female", "GM", "GF"),
-            Person("F", "Male"),
-            Person("C", "Female", "M", "F"),
+            Person("G1", "Female"),
+            Person("G2", "Male"),
+            Person("M1", "Female", "G1", "G2"),
+            Person("F1", "Male"),
+            Person("C1", "Female", "M1", "F1"),
         ]
     )
-    plan = plan_units(pedigree, ("GM", "M", "F", "C"), max_states=64, cut_at=("M",))
-    upper = next(unit for unit in plan.units if ("upper", "M") in unit.people)
-    lower = next(unit for unit in plan.units if ("lower", "M") in unit.people)
+    plan = plan_units(pedigree, ("G1", "M1", "F1", "C1"), max_states=64, cut_at=("M1",))
+    upper = next(unit for unit in plan.units if ("upper", "M1") in unit.people)
+    lower = next(unit for unit in plan.units if ("lower", "M1") in unit.people)
     loci = Loci("1", [10])
     aa, ag = _pair(0, 0), _pair(0, 2) | _pair(2, 0)
     evidence = {
-        "GM": _Calls(loci, [aa], [-1], [[1, 0, 0]]),
-        "M": _Calls(loci, [_TWO_ANY], [-1], [[0, 0, 0]]),
-        "F": _Calls(loci, [aa], [-1], [[1, 0, 0]]),
-        "C": _Calls(loci, [ag], [-1], [[1, 0, 0]]),
+        "G1": _Calls(loci, [aa], [-1], [[1, 0, 0]]),
+        "M1": _Calls(loci, [_TWO_ANY], [-1], [[0, 0, 0]]),
+        "F1": _Calls(loci, [aa], [-1], [[1, 0, 0]]),
+        "C1": _Calls(loci, [ag], [-1], [[1, 0, 0]]),
     }
-    assert set(upper.tested) == {"GM", "M"}
-    assert set(lower.tested) == {"M", "F", "C"}
+    assert set(upper.tested) == {"G1", "M1"}
+    assert set(lower.tested) == {"M1", "F1", "C1"}
     for unit, occurrence, expected in (
-        (upper, ("upper", "M"), sum(_pair(0, base) for base in range(4))),
-        (lower, ("lower", "M"), _CARRIES[2] & _TWO_ANY),
+        (upper, ("upper", "M1"), sum(_pair(0, base) for base in range(4))),
+        (lower, ("lower", "M1"), _CARRIES[2] & _TWO_ANY),
     ):
         local = {name: evidence[name] for name in unit.tested}
         result = project_forced(unit, local, loci, max_bytes=1024**2)
