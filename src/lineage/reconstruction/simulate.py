@@ -14,7 +14,11 @@ import numpy.typing as npt
 
 from lineage import _grch37
 from lineage.maps import GeneticMap
-from lineage.reconstruction._validation import _integer
+from lineage.reconstruction._validation import (
+    _check_genetic_map,
+    _check_pedigree,
+    _integer,
+)
 from lineage.reconstruction.pedigree import Pedigree, _tested_names
 from lineage.types import ABSENT, UNKNOWN, Haplotypes, Loci, Sex, _readonly
 
@@ -208,8 +212,7 @@ def synthetic_panel(
     seed : int, optional
         Nonnegative seed for reproducible draws.
     """
-    if not isinstance(genetic_map, GeneticMap):
-        raise TypeError("genetic_map must be a GeneticMap")
+    _check_genetic_map(genetic_map)
     count = _integer(count, "count", 1)
     run_seed = _seed(seed)
     if chromosomes is None:
@@ -433,10 +436,8 @@ def simulate_pedigree(
     seed : int, optional
         Nonnegative seed. The result records the seed used.
     """
-    if not isinstance(pedigree, Pedigree):
-        raise TypeError("pedigree must be a Pedigree")
-    if not isinstance(genetic_map, GeneticMap):
-        raise TypeError("genetic_map must be a GeneticMap")
+    _check_pedigree(pedigree)
+    _check_genetic_map(genetic_map)
     if not isinstance(founders, str):
         raise TypeError("founders must be a str")
     if founders not in ("independent", "correlated"):
