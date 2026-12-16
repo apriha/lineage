@@ -1,8 +1,11 @@
-"""Shared scalar validation for reconstruction."""
+"""Shared input validation for reconstruction."""
 
 from __future__ import annotations
 
 import numpy as np
+
+from lineage.maps import GeneticMap
+from lineage.reconstruction.pedigree import Pedigree
 
 
 def _integer(value: object, label: str, minimum: int) -> int:
@@ -16,3 +19,15 @@ def _integer(value: object, label: str, minimum: int) -> int:
     if checked < minimum:
         raise ValueError(f"{label} must be at least {minimum}")
     return checked
+
+
+def _check_pedigree(value: object) -> None:
+    """Require a Pedigree input."""
+    if not isinstance(value, Pedigree):
+        raise TypeError("pedigree must be a Pedigree")
+
+
+def _check_genetic_map(value: object) -> None:
+    """Require a GeneticMap input."""
+    if not isinstance(value, GeneticMap):
+        raise TypeError("genetic_map must be a GeneticMap")

@@ -100,31 +100,51 @@ def transmit(
 
     allowed = np.where(contradiction, raw, feasible)
     kinds = child.kinds.copy()
+    gained = _forced_genotype_gain(raw, allowed, _dosage(allowed), copies=copies)
+    kinds[gained, _GENOTYPE] = _FORCED
+    calls, phase_conflict = _finalize_calls(
+        child, raw_transposed, forced, allowed, kinds, copies=copies
+    )
+    for array in (maternal, paternal, contradiction, phase_conflict):
+        array.setflags(write=False)
+    return MendelResult(calls, maternal, paternal, contradiction, phase_conflict)
+
+
+def _forced_genotype_gain(
+    raw: _Masks,
+    allowed: _Masks,
+    dosage: npt.NDArray[np.int8],
+    *,
+    copies: int,
+) -> _Bools:
+    """Say where constraints narrow an unknown domain or force another copy."""
     narrowed = (raw == _UNRESTRICTED[copies]) & (allowed != raw)
-    gained = (_dosage(allowed) > _dosage(raw)).any(axis=0)
-    kinds[narrowed | gained, _GENOTYPE] = _FORCED
+    gained: _Bools = narrowed | (dosage > _dosage(raw)).any(axis=0)
+    return gained
+
+
+def _finalize_calls(
+    child: _Calls,
+    raw_transposed: _Masks,
+    forced: _Bools,
+    allowed: _Masks,
+    kinds: npt.NDArray[np.uint8],
+    *,
+    copies: int,
+) -> tuple[_DerivedCalls, _Bools]:
+    """Finalize origin, phase and missing kinds on a resolved call block."""
     kinds[forced, _ORIGIN] = _FORCED
     kinds[:, _PHASE] = _MISSING
-    sets = np.full(len(raw), -1, dtype=np.int32)
-    phase_conflict = np.zeros(len(raw), dtype=np.bool_)
+    sets = np.full(len(allowed), -1, dtype=np.int32)
+    phase_conflict = np.zeros(len(allowed), dtype=np.bool_)
     if copies == 2:
         kinds[forced, _PHASE] = _FORCED
         sets[forced] = 0
         _keep_assertions(
             child, raw_transposed, forced, allowed, kinds, sets, phase_conflict
         )
-
     kinds[allowed == _UNRESTRICTED[copies], _GENOTYPE] = _MISSING
-
-    for array in (maternal, paternal, contradiction, phase_conflict):
-        array.setflags(write=False)
-    return MendelResult(
-        _DerivedCalls(child.loci, allowed, sets, kinds),
-        maternal,
-        paternal,
-        contradiction,
-        phase_conflict,
-    )
+    return _DerivedCalls(child.loci, allowed, sets, kinds), phase_conflict
 
 
 def _transpose(allowed: _Masks) -> _Masks:
