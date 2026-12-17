@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final, Self, TypeAlias, TypeVar
 
 import numpy as np
 import numpy.typing as npt
+import pandas as pd
 
 from lineage import _grch37
 
-__all__ = ["ABSENT", "UNKNOWN", "Haplotypes", "Loci", "Sex"]
+__all__ = ["ABSENT", "UNKNOWN", "Haplotypes", "Loci", "SegmentFilter", "Sex"]
+
+#: A per-locus keep mask on the common SNP frame.
+SegmentFilter: TypeAlias = Callable[[pd.DataFrame], "pd.Series[bool]"]
 
 _UInt32s: TypeAlias = npt.NDArray[np.uint32]
 _Objects: TypeAlias = npt.NDArray[np.object_]

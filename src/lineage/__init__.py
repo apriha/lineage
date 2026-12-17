@@ -4,23 +4,36 @@ tools for analyzing and exploring genetic relationships
 
 """
 
+from __future__ import annotations
+
 import datetime
 import importlib.metadata
 import logging
 import os
 import re
-from itertools import chain, combinations
 
 import numpy as np
 import pandas as pd
 from snps.utils import Parallelizer, create_dir, save_df_as_csv
 
-from lineage._grch37 import LENGTHS as _GRCH37_LENGTHS
 from lineage.exceptions import LineageError as _LineageError
 from lineage.generator import SyntheticRelatedGenerator as SyntheticRelatedGenerator
 from lineage.individual import Individual
 from lineage.resources import ResourceProvider as _ResourceProvider
 from lineage.resources import Resources, _UnknownMap
+from lineage.shared_dna import (
+    _ExcludeRegions,
+    _get_alleles,
+    _is_strand_ambiguous,
+    _keep_strand_unambiguous,
+    _no_shared_allele,
+    _same_genotype,
+)
+from lineage.shared_dna import (
+    find_shared_dna as _find_shared_dna,
+)
+from lineage.types import SegmentFilter as _SegmentFilter
+from lineage.types import Sex as _Sex
 from lineage.visualization import plot_chromosomes
 
 __version__ = importlib.metadata.version("lineage")
@@ -400,7 +413,7 @@ class Lineage:
 
         # load the specified genetic map (one genetic map for each chromosome)
         try:
-            genetic_map_dfs = self._resources.get_genetic_map(genetic_map).tables
+            resolved_map = self._resources.get_genetic_map(genetic_map)
         except _UnknownMap:
             logger.warning("Invalid genetic map")
             return self._find_shared_dna_return_helper(
@@ -412,121 +425,33 @@ class Lineage:
                 two_chrom_discrepant_snps,
             )
 
-        # generate a list of dynamically named columns for each individual's genotype
-        # (e.g., genotype0, genotype1, etc).
-        cols = [f"genotype{i}" for i in range(len(individuals))]
-
-        # set the reference SNPs to compare to be that of the first individual
-        df = individuals[0].snps
-        df = df.rename(columns={"genotype": cols[0]})
-
-        # build-up a dataframe of SNPs that are common to all individuals
-        for i, ind in enumerate(individuals[1:]):
-            # join SNPs for all individuals
-            df = df.join(ind.snps["genotype"], how="inner")
-            df = df.rename(columns={"genotype": cols[i + 1]})
-
+        filters: list[_SegmentFilter] = []
         if exclude_strand_ambiguous:
-            df = df.loc[~self._is_strand_ambiguous(df, cols)]
-
-        # set a flag for if one individual is male (i.e., only one chromosome match on the X
-        # chromosome is possible in the non-PAR region)
-        one_x_chrom = self._is_one_individual_male(individuals)
-
-        # create tasks to compute the genetic distances (cMs) between each SNP on each chromosome
-        tasks = []
-        chroms_to_drop = []
-        for chrom, chrom_df in df.groupby("chrom", sort=False):
-            if chrom == "X":
-                x_tables = [
-                    genetic_map_dfs[region]
-                    for region in ("X_par1", "X", "X_par2")
-                    if region in genetic_map_dfs
-                ]
-                if not x_tables:
-                    chroms_to_drop.append(chrom)
-                    continue
-                chrom_map = pd.concat(x_tables, ignore_index=True)
-            elif chrom in _GRCH37_LENGTHS and chrom in genetic_map_dfs:
-                chrom_map = genetic_map_dfs[chrom]
-            else:
-                chroms_to_drop.append(chrom)
-                continue
-
-            # each task requires the genetic map for the chromosome and the positions of all SNPs
-            # in common on that chromosome
-            tasks.append(
-                {
-                    "genetic_map": chrom_map,
-                    # get positions for the current chromosome
-                    "snps": pd.DataFrame(chrom_df["pos"]),
-                }
-            )
-
-        # drop chromosomes without genetic distance data (e.g., chroms MT, PAR, etc.)
-        for chrom in chroms_to_drop:
-            df = df.drop(df.loc[df["chrom"] == chrom].index)
-
-        # determine the genetic distance between each SNP using the specified genetic map
-        snp_distances = map(self._compute_snp_distances, tasks)
-        snp_distances = pd.concat(snp_distances)
-
-        # extract the column "cM_from_prev_snp" from the result and add that to the dataframe
-        # of SNPs common to all individuals; now we have the genetic distance between each SNP
-        df["cM_from_prev_snp"] = snp_distances["cM_from_prev_snp"]
-
-        # now we apply a mask for whether all individuals match on one or two chromosomes...
-        # first, set all rows for these columns to True
-        # first, set all rows for these masks to True
-        one_chrom_match = np.ones(len(df), dtype=bool)
-        two_chrom_match = np.ones(len(df), dtype=bool)
-
-        # get the alleles of each individual once, as arrays of character codes
-        alleles = {col: self._get_alleles(df[col]) for col in cols}
-        notnull = {col: df[col].notnull().to_numpy() for col in cols}
-
-        for genotype1, genotype2 in combinations(cols, 2):
-            both_notnull = notnull[genotype1] & notnull[genotype2]
-
-            # determine where individuals share an allele on one chromosome (i.e., set to False
-            # when at least one allele doesn't match for all individuals)
-            one_chrom_match &= ~(
-                both_notnull
-                & self._no_shared_allele(alleles[genotype1], alleles[genotype2])
-            )
-
-            # determine where individuals share alleles on two chromosomes (i.e., set to False
-            # when two alleles don't match for all individuals)
-            two_chrom_match &= ~(
-                both_notnull
-                & ~self._same_genotype(alleles[genotype1], alleles[genotype2])
-            )
-
-        df["one_chrom_match"] = one_chrom_match
-        df["two_chrom_match"] = two_chrom_match
-
-        # SNPs in excluded regions never match, and segments aren't stitched across them
-        df["excluded"] = self._in_regions(df, exclude_regions)
+            filters.append(_keep_strand_unambiguous)
         if exclude_regions:
-            df.loc[df["excluded"], ["one_chrom_match", "two_chrom_match"]] = False
+            filters.append(_ExcludeRegions(tuple(exclude_regions)))
 
-        # genotype columns are no longer required for calculation
-        df = df.drop(cols, axis=1)
+        sex_by_label = {"Male": _Sex.MALE, "Female": _Sex.FEMALE}
+        sexes: list[_Sex | None] = [None] * len(individuals)
+        # Sex detection scans the SNPs, and one male is enough to constrain X matching.
+        for i, ind in enumerate(individuals):
+            sex = sex_by_label.get(ind.sex)
+            sexes[i] = sex
+            if sex is _Sex.MALE:
+                break
 
-        # find shared DNA on one chrom
-        one_chrom_shared_dna, one_chrom_discrepant_snps = self._find_shared_dna_helper(
-            df[["chrom", "pos", "cM_from_prev_snp", "excluded", "one_chrom_match"]],
-            cM_threshold,
-            snp_threshold,
-            one_x_chrom,
+        result = _find_shared_dna(
+            [ind.snps for ind in individuals],
+            [ind.name for ind in individuals],
+            sexes,
+            resolved_map,
+            cm_threshold=cM_threshold,
+            snp_threshold=snp_threshold,
+            filters=filters,
         )
-        # find shared DNA on two chroms
-        two_chrom_shared_dna, two_chrom_discrepant_snps = self._find_shared_dna_helper(
-            df[["chrom", "pos", "cM_from_prev_snp", "excluded", "two_chrom_match"]],
-            cM_threshold,
-            snp_threshold,
-            one_x_chrom,
-        )
+        one_chrom_shared_dna = result.one_chrom
+        two_chrom_shared_dna = result.two_chrom
+        one_chrom_discrepant_snps, two_chrom_discrepant_snps = result._legacy_rsids()
 
         if shared_genes:
             # http://seqanswers.com/forums/showthread.php?t=22336
@@ -562,35 +487,6 @@ class Lineage:
             one_chrom_discrepant_snps,
             two_chrom_discrepant_snps,
         )
-
-    def _find_shared_dna_helper(self, df, cM_threshold, snp_threshold, one_x_chrom):
-        tasks = []
-
-        # split SNPs by chromosome once, preserving the order of chromosomes
-        for chrom, chrom_df in df.groupby("chrom", sort=False):
-            tasks.append(
-                {
-                    "df": chrom_df,
-                    "chrom": chrom,
-                    "cM_threshold": cM_threshold,
-                    "snp_threshold": snp_threshold,
-                    "one_x_chrom": one_x_chrom,
-                }
-            )
-
-        # compute shared DNA between individuals
-        results = map(self._compute_shared_dna, tasks)
-
-        shared_dna = []
-        discrepant_snps = pd.Index([], name="rsid")
-        for result in list(results):
-            shared_dna.append(result["shared_dna"])
-            discrepant_snps = discrepant_snps.append(result["discrepant_snps"])
-
-        # https://stackoverflow.com/a/952952
-        shared_dna = list(chain.from_iterable(shared_dna))
-
-        return (self._convert_shared_dna_list_to_df(shared_dna), discrepant_snps)
 
     def _find_shared_dna_output_helper(
         self,
@@ -687,12 +583,6 @@ class Lineage:
             "two_chrom_discrepant_snps": two_chrom_discrepant_snps,
         }
 
-    def _convert_shared_dna_list_to_df(self, shared_dna):
-        df = pd.DataFrame(shared_dna, columns=["chrom", "start", "end", "cMs", "snps"])
-        df.index.name = "segment"
-        df.index = df.index + 1
-        return df
-
     def _compute_shared_genes(self, shared_dna, annotations):
         shared_genes_dfs = []
         shared_genes = pd.DataFrame()
@@ -727,41 +617,10 @@ class Lineage:
 
         return shared_genes
 
-    @staticmethod
-    def _get_alleles(genotypes):
-        """Get the first two alleles of each genotype as character codes.
-
-        Comparing alleles as arrays of character codes is much faster than comparing
-        characters of genotype strings with the pandas ``.str`` accessor.
-
-        Parameters
-        ----------
-        genotypes : pandas.Series
-            genotypes (e.g., "AG", or "A" for one allele)
-
-        Returns
-        -------
-        numpy.ndarray
-            (n, 2) array of character codes, where 0 indicates no allele
-        """
-        return genotypes.fillna("").to_numpy(dtype="U2").view(np.uint32).reshape(-1, 2)
-
-    @staticmethod
-    def _no_shared_allele(alleles1, alleles2):
-        """Flag genotypes that don't share an allele (character codes from `_get_alleles`)."""
-        return ~(
-            (alleles1[:, :, np.newaxis] == alleles2[:, np.newaxis, :])
-            & (alleles1[:, :, np.newaxis] != 0)
-        ).any(axis=(1, 2))
-
-    @staticmethod
-    def _same_genotype(alleles1, alleles2):
-        """Flag genotypes with the same alleles, in either order (from `_get_alleles`)."""
-        return (alleles1 == alleles2).all(axis=1) | (
-            (alleles1[:, 0] == alleles2[:, 1])
-            & (alleles1[:, 1] == alleles2[:, 0])
-            & (alleles1[:, 1] != 0)
-        )
+    _get_alleles = staticmethod(_get_alleles)
+    _no_shared_allele = staticmethod(_no_shared_allele)
+    _same_genotype = staticmethod(_same_genotype)
+    _is_strand_ambiguous = staticmethod(_is_strand_ambiguous)
 
     @classmethod
     def _is_discordant(cls, genotypes1, genotypes2):
@@ -789,39 +648,6 @@ class Lineage:
             & cls._no_shared_allele(
                 cls._get_alleles(genotypes1), cls._get_alleles(genotypes2)
             )
-        )
-
-    @staticmethod
-    def _is_strand_ambiguous(df, cols):
-        """Flag strand-ambiguous (A/T and C/G) SNPs.
-
-        A SNP is strand-ambiguous if the alleles observed across all genotype columns are
-        exactly A and T, or exactly C and G; for these SNPs, a genotype reported relative to
-        the opposite strand looks like a valid genotype rather than an error.
-
-        Parameters
-        ----------
-        df : pandas.DataFrame
-            SNPs with a genotype column for each individual
-        cols : list of str
-            genotype columns
-
-        Returns
-        -------
-        pandas.Series
-            True for each strand-ambiguous SNP
-        """
-        alleles = {
-            base: np.logical_or.reduce(
-                [df[col].str.contains(base, na=False).values for col in cols]
-            )
-            for base in "ACGT"
-        }
-
-        return pd.Series(
-            (alleles["A"] & alleles["T"] & ~alleles["C"] & ~alleles["G"])
-            | (alleles["C"] & alleles["G"] & ~alleles["A"] & ~alleles["T"]),
-            index=df.index,
         )
 
     def _resolve_regions(self, regions):
@@ -923,199 +749,6 @@ class Lineage:
             resolved.append((match[1], bands["start"].min() + 1, bands["end"].max()))
 
         return resolved
-
-    @staticmethod
-    def _in_regions(df, regions):
-        """Flag SNPs within any of the ``(chrom, start, end)`` regions."""
-        in_regions = np.zeros(len(df), dtype=bool)
-
-        for chrom, start, end in regions:
-            in_regions |= (
-                (df["chrom"] == chrom) & (df["pos"] >= start) & (df["pos"] <= end)
-            ).values
-
-        return in_regions
-
-    def _is_one_individual_male(self, individuals):
-        for ind in individuals:
-            if ind.sex == "Male":
-                return True
-        return False
-
-    def _compute_snp_distances(self, task):
-        """Compute genetic distance in cMs between SNPs.
-
-        Parameters
-        ----------
-        task : dict
-            dict with `snps` to compute distance between using `genetic_map`
-
-        Returns
-        -------
-        pandas.DataFrame
-            genetic distances between SNPs
-        """
-        genetic_map = task["genetic_map"]
-        temp = task["snps"]
-
-        # merge genetic map for this chrom
-        temp = pd.concat([temp, genetic_map], ignore_index=False, sort=True)
-
-        # sort based on pos
-        temp = temp.sort_values("pos")
-
-        # fill recombination rates forward
-        temp["rate"] = temp["rate"].ffill()
-
-        # assume recombination rate of 0 for SNPs upstream of first defined rate
-        temp["rate"] = temp["rate"].fillna(0)
-
-        # get difference between positions
-        pos_diffs = np.ediff1d(temp["pos"])
-
-        # compute cMs between each pos based on probabilistic recombination rate
-        # https://www.biostars.org/p/123539/
-        cMs_match_segment = (temp["rate"] * np.r_[pos_diffs, 0] / 1e6).values
-
-        # add back into temp
-        temp["cMs"] = np.r_[0, cMs_match_segment][:-1]
-
-        temp = temp.reset_index()
-
-        # use null `map` values to find locations of SNPs
-        snp_indices = temp.loc[temp["map"].isnull()].index
-
-        # use SNP indices to determine boundaries over which to sum cMs
-        start_snp_ix = snp_indices + 1
-        end_snp_ix = np.r_[snp_indices, snp_indices[-1]][1:] + 1
-        snp_boundaries = np.c_[start_snp_ix, end_snp_ix]
-
-        # sum cMs between SNPs to get total cM distance between SNPs
-        # http://stackoverflow.com/a/7471967
-        c = np.r_[0, temp["cMs"].cumsum()][snp_boundaries]
-        cM_from_prev_snp = c[:, 1] - c[:, 0]
-
-        temp = temp.loc[temp["map"].isna()]
-
-        # add back into temp
-        temp["cM_from_prev_snp"] = np.r_[0, cM_from_prev_snp][:-1]
-
-        # restore index
-        temp = temp.set_index("index")
-
-        return pd.DataFrame(temp["cM_from_prev_snp"])
-
-    def _compute_shared_dna(self, task):
-        df = task["df"]
-        chrom = task["chrom"]
-        cM_threshold = task["cM_threshold"]
-        snp_threshold = task["snp_threshold"]
-        one_x_chrom = task["one_x_chrom"]
-
-        if "one_chrom_match" in df:
-            match_col = "one_chrom_match"
-        else:
-            match_col = "two_chrom_match"
-
-        shared_dna = []
-        discrepant_snps = pd.Index([], name="rsid")
-
-        # set two_chrom_match in non-PAR region to False if an individual is male
-        if chrom == "X" and match_col == "two_chrom_match" and one_x_chrom:
-            df = df.copy()
-            # https://www.ncbi.nlm.nih.gov/grc/human
-            df.loc[
-                (df["chrom"] == "X") & (df["pos"] > 2699520) & (df["pos"] < 154931044),
-                "two_chrom_match",
-            ] = False
-
-        # get consecutive strings of Trues, for where there's a one or two chrom match between
-        # individuals, depending on the task; http://stackoverflow.com/a/17151327
-        a = df[match_col].values
-        a = np.r_[a, False]
-        a_rshifted = np.roll(a, 1)
-        starts = a & ~a_rshifted
-        ends = ~a & a_rshifted
-        a_starts = np.nonzero(starts)[0]
-        a_starts = np.reshape(a_starts, (len(a_starts), 1))
-        a_ends = np.nonzero(ends)[0]
-        a_ends = np.reshape(a_ends, (len(a_ends), 1))
-
-        # get the matching segments
-        matches = np.hstack((a_starts, a_ends))
-
-        # compute total cMs for each matching segment (from its first SNP to its last SNP)
-        cum_cM = df["cM_from_prev_snp"].cumsum().to_numpy()
-        cMs_match_segment = cum_cM[matches[:, 1] - 1] - cum_cM[matches[:, 0]]
-
-        # get matching segments where total cMs is greater than the threshold
-        matches_passed = matches[np.where(cMs_match_segment > cM_threshold)]
-
-        # segments aren't stitched across SNPs in excluded regions
-        excluded = np.r_[df["excluded"].values, False]
-
-        # get indices where a_end boundary is adjacent to a_start, perhaps indicating a
-        # discrepant SNP
-        adjacent_ix = np.where(
-            (np.roll(matches_passed[:, 0], -1) - matches_passed[:, 1] == 1)
-            & ~excluded[matches_passed[:, 1]]
-        )
-
-        # if there are adjacent segments
-        if len(adjacent_ix[0]) != 0:
-            discrepant_snps = df.iloc[matches_passed[adjacent_ix[0], 1]].index
-            matches_stitched = np.array([0, 0])
-            prev = -1
-            counter = 0
-
-            # stitch together adjacent segments
-            for x in matches_passed:
-                if prev != -1 and prev + 1 == x[0] and not excluded[prev]:
-                    matches_stitched[counter, 1] = x[1]
-                else:
-                    matches_stitched = np.vstack((matches_stitched, x))
-                    counter += 1
-
-                prev = x[1]
-
-            matches_passed = matches_stitched[1:]
-
-        snp_counts = matches_passed[:, 1] - matches_passed[:, 0]
-
-        # apply SNP count threshold for each matching segment; we now have the shared DNA
-        # segments that pass the centiMorgan and SNP thresholds
-        matches_passed = matches_passed[np.where(snp_counts > snp_threshold)]
-
-        # compute total cMs for each match segment
-        cMs_match_segment = (
-            cum_cM[matches_passed[:, 1] - 1] - cum_cM[matches_passed[:, 0]]
-        )
-
-        discrepant_snps_passed = pd.Index([], name="rsid")
-        # save matches for this chromosome
-        for counter, x in enumerate(matches_passed):
-            d = {
-                "chrom": chrom,
-                "start": df.iloc[x[0]].pos,
-                "end": df.iloc[x[1] - 1].pos,
-                "cMs": cMs_match_segment[counter],
-                "snps": x[1] - x[0],
-            }
-
-            # ensure discrepant SNPs are in shared DNA segments
-            for discrepant_snp in discrepant_snps:
-                if d["start"] <= df.loc[discrepant_snp].pos <= d["end"]:
-                    discrepant_snps_passed = discrepant_snps_passed.append(
-                        df.loc[[discrepant_snp]].index
-                    )
-
-            # remove found discrepant SNPs from search on next iteration
-            discrepant_snps = discrepant_snps.drop(
-                discrepant_snps_passed, errors="ignore"
-            )
-
-            shared_dna.append(d)
-        return {"shared_dna": shared_dna, "discrepant_snps": discrepant_snps_passed}
 
     def _remap_snps_to_GRCh37(self, individuals):
         for ind in individuals:
