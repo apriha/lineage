@@ -45,7 +45,19 @@ Data Resources
 lineage.resources
 ~~~~~~~~~~~~~~~~~
 
-Resource management for genetic maps and reference data.
+By default, ``Resources()`` stores downloads in the directory returned by
+``pooch.os_cache("lineage")``. Use ``Resources(cache_dir=...)`` to choose a
+different directory. The provider checks the SHA-256 digest of each genetic
+map and the hg19 cytoband table.
+
+UCSC updates its hg19 gene tables at the same URLs. The provider checks
+the table formats and transcript IDs without requiring a fixed checksum.
+It reuses cached files offline. To reproduce an analysis, keep
+``knownGene_hg19.txt.gz`` and ``kgXref_hg19.txt.gz`` together.
+
+For the latest annotations, or if the cached tables are incompatible,
+load both tables with a new provider and an empty cache directory.
+Different downloads may give different gene annotations.
 
 .. automodule:: lineage.resources
    :members:

@@ -2,10 +2,14 @@
 
 import os
 import tempfile
-from unittest.mock import Mock, patch
 
 from lineage.generator import SyntheticRelatedGenerator
-from tests import BaseLineageTestCase, synthetic_genetic_map
+from tests import BaseLineageTestCase
+from tests.support.fake_resources import (
+    FakeResources,
+    map_from_frames,
+    synthetic_genetic_map,
+)
 
 
 class TestSyntheticRelatedGenerator(BaseLineageTestCase):
@@ -323,19 +327,14 @@ class TestSyntheticRelatedGenerator(BaseLineageTestCase):
 
         gen = SyntheticRelatedGenerator(build=37, seed=1234, crossovers_per_chrom=1.0)
 
-        # patching the getter also bypasses any map that other tests left loaded
-        with (
-            tempfile.TemporaryDirectory() as tmpdir,
-            patch(
-                "lineage.resources.Resources.get_genetic_map_HapMapII_GRCh37",
-                Mock(return_value=synthetic_genetic_map()),
-            ),
-        ):
+        with tempfile.TemporaryDirectory() as tmpdir:
             # Generate and save siblings with sufficient SNPs for reliable detection
             paths = gen.save_sibling_pair(tmpdir, num_snps=500000)
 
             # Load with lineage and find shared DNA
             lineage_obj = Lineage(output_dir=tmpdir)
+            genetic_map = map_from_frames("HapMap2", synthetic_genetic_map())
+            lineage_obj._resources = FakeResources({"HapMap2": genetic_map})
             sib1 = lineage_obj.create_individual("Sibling1", paths[0])
             sib2 = lineage_obj.create_individual("Sibling2", paths[1])
             results = lineage_obj.find_shared_dna([sib1, sib2], save_output=False)
