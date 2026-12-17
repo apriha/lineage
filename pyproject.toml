@@ -46,6 +46,7 @@ dependencies = [
     "matplotlib>=3.10.7",
     "atomicwrites>=1.4",
     "snps>=2.12.1",
+    "pooch>=1.8",
 ]
 
 [project.urls]
@@ -89,10 +90,13 @@ module = [
     "lineage",
     "lineage.generator",
     "lineage.individual",
-    "lineage.resources",
     "lineage.visualization",
 ]
 ignore_errors = true
+
+[[tool.mypy.overrides]]
+module = "pooch.*"
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

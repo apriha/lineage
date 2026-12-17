@@ -15,9 +15,12 @@ import numpy as np
 import pandas as pd
 from snps.utils import Parallelizer, create_dir, save_df_as_csv
 
+from lineage._grch37 import LENGTHS as _GRCH37_LENGTHS
+from lineage.exceptions import LineageError as _LineageError
 from lineage.generator import SyntheticRelatedGenerator as SyntheticRelatedGenerator
 from lineage.individual import Individual
-from lineage.resources import Resources
+from lineage.resources import ResourceProvider as _ResourceProvider
+from lineage.resources import Resources, _UnknownMap
 from lineage.visualization import plot_chromosomes
 
 __version__ = importlib.metadata.version("lineage")
@@ -56,7 +59,8 @@ class Lineage:
         output_dir : str
             name / path of output directory
         resources_dir : str
-            name / path of resources directory
+            Directory for downloads and generated examples. Defaults to
+            ``./resources``.
         parallelize : bool
             utilize multiprocessing to speedup calculations
         processes : int, optional
@@ -67,7 +71,8 @@ class Lineage:
 
         self._output_dir = output_dir
         self._resources_dir = resources_dir
-        self._resources = Resources(resources_dir=resources_dir)
+        self._example_dir = os.path.abspath(resources_dir)
+        self._resources: _ResourceProvider = Resources(self._example_dir)
         self._parallelizer = Parallelizer(parallelize=parallelize, processes=processes)
 
     def create_individual(self, name, raw_data=(), **kwargs):
@@ -113,7 +118,29 @@ class Lineage:
             - 'sibling1': path to first sibling file
             - 'sibling2': path to second sibling file
         """
-        return self._resources.create_example_datasets()
+        gen = SyntheticRelatedGenerator(build=37, seed=47)
+
+        parent_path, child_path = gen.save_parent_child_pair(
+            self._example_dir,
+            parent_format="23andme",
+            child_format="ftdna",
+            num_snps=900000,
+            discordant_rate=0.0001,  # ~0.01% discordant SNPs
+        )
+
+        sib1_path, sib2_path = gen.save_sibling_pair(
+            self._example_dir,
+            sib1_format="23andme",
+            sib2_format="ftdna",
+            num_snps=900000,
+        )
+
+        return {
+            "parent": parent_path,
+            "child": child_path,
+            "sibling1": sib1_path,
+            "sibling2": sib2_path,
+        }
 
     def find_discordant_snps(
         self,
@@ -372,9 +399,10 @@ class Lineage:
             )
 
         # load the specified genetic map (one genetic map for each chromosome)
-        genetic_map_dfs = self._resources.get_genetic_map(genetic_map)
-
-        if len(genetic_map_dfs) == 0:
+        try:
+            genetic_map_dfs = self._resources.get_genetic_map(genetic_map).tables
+        except _UnknownMap:
+            logger.warning("Invalid genetic map")
             return self._find_shared_dna_return_helper(
                 one_chrom_shared_dna,
                 two_chrom_shared_dna,
@@ -409,7 +437,19 @@ class Lineage:
         tasks = []
         chroms_to_drop = []
         for chrom, chrom_df in df.groupby("chrom", sort=False):
-            if chrom not in genetic_map_dfs:
+            if chrom == "X":
+                x_tables = [
+                    genetic_map_dfs[region]
+                    for region in ("X_par1", "X", "X_par2")
+                    if region in genetic_map_dfs
+                ]
+                if not x_tables:
+                    chroms_to_drop.append(chrom)
+                    continue
+                chrom_map = pd.concat(x_tables, ignore_index=True)
+            elif chrom in _GRCH37_LENGTHS and chrom in genetic_map_dfs:
+                chrom_map = genetic_map_dfs[chrom]
+            else:
                 chroms_to_drop.append(chrom)
                 continue
 
@@ -417,7 +457,7 @@ class Lineage:
             # in common on that chromosome
             tasks.append(
                 {
-                    "genetic_map": genetic_map_dfs[chrom],
+                    "genetic_map": chrom_map,
                     # get positions for the current chromosome
                     "snps": pd.DataFrame(chrom_df["pos"]),
                 }
@@ -489,8 +529,18 @@ class Lineage:
         )
 
         if shared_genes:
-            one_chrom_shared_genes = self._compute_shared_genes(one_chrom_shared_dna)
-            two_chrom_shared_genes = self._compute_shared_genes(two_chrom_shared_dna)
+            # http://seqanswers.com/forums/showthread.php?t=22336
+            annotations = self._resources.get_known_genes().join(
+                self._resources.get_gene_xref()
+            )
+            one_chrom_shared_genes = self._compute_shared_genes(
+                one_chrom_shared_dna, annotations
+            )
+            two_chrom_shared_genes = self._compute_shared_genes(
+                two_chrom_shared_dna, annotations
+            )
+            # Release the full transcript table before plotting.
+            del annotations
 
         if save_output:
             self._find_shared_dna_output_helper(
@@ -563,7 +613,7 @@ class Lineage:
                 float_format=float_format,
             )
 
-        cytobands = self._resources.get_cytoBand_hg19()
+        cytobands = self._resources.get_cytobands()
 
         individuals_filename = ""
         individuals_plot_title = ""
@@ -643,22 +693,16 @@ class Lineage:
         df.index = df.index + 1
         return df
 
-    def _compute_shared_genes(self, shared_dna):
-        knownGenes = self._resources.get_knownGene_hg19()
-        kgXref = self._resources.get_kgXref_hg19()
-
-        # http://seqanswers.com/forums/showthread.php?t=22336
-        df = knownGenes.join(kgXref)
-
+    def _compute_shared_genes(self, shared_dna, annotations):
         shared_genes_dfs = []
         shared_genes = pd.DataFrame()
 
         for shared_segment in shared_dna.itertuples():
             # determine genes transcribed from this shared DNA segment
-            temp = df.loc[
-                (df["chrom"] == shared_segment.chrom)
-                & (df["txStart"] >= shared_segment.start)
-                & (df["txEnd"] <= shared_segment.end)
+            temp = annotations.loc[
+                (annotations["chrom"] == shared_segment.chrom)
+                & (annotations["txStart"] >= shared_segment.start)
+                & (annotations["txEnd"] <= shared_segment.end)
             ].copy()
 
             # select subset of columns
@@ -825,6 +869,7 @@ class Lineage:
 
         chroms = [str(i) for i in range(1, 23)] + ["X", "Y", "MT"]
         resolved = []
+        cytobands = None
 
         for region in items:
             if not isinstance(region, str):
@@ -852,17 +897,19 @@ class Lineage:
             if match is None:
                 raise ValueError(f"Invalid cytoband: {region}")
 
-            try:
-                cytobands = self._resources.get_cytoBand_hg19()
-            except OSError:
-                # the cytoBand table couldn't be downloaded
-                cytobands = pd.DataFrame()
+            if cytobands is None:
+                unavailable = None
+                try:
+                    cytobands = self._resources.get_cytobands()
+                except _LineageError as exc:
+                    unavailable = exc
+                    cytobands = pd.DataFrame()
 
-            if cytobands.empty:
-                raise ValueError(
-                    f"Cytoband table not available to resolve {region}; specify the region "
-                    "as a (chrom, start, end) tuple instead"
-                )
+                if cytobands.empty:
+                    raise ValueError(
+                        f"Cytoband table not available to resolve {region}; specify the region "
+                        "as a (chrom, start, end) tuple instead"
+                    ) from unavailable
 
             # a band also matches all of its sub-bands (e.g., 6p21.3 matches 6p21.31-33)
             bands = cytobands.loc[

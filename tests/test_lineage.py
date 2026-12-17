@@ -1,12 +1,16 @@
 import os
 import tempfile
-from unittest.mock import Mock, patch
+from contextlib import chdir
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 
 from lineage import PILEUP_REGIONS, Lineage
+from lineage.maps import GeneticMap
 from tests import BaseLineageTestCase
+from tests.support.fake_resources import FakeResources, map_from_frames
 from tests.test_config import SHARED_GENE_COUNTS
 
 
@@ -130,33 +134,14 @@ class TestLineage(BaseLineageTestCase):
         if self.downloads_enabled:
             f()
         else:
-            genetic_map_patch = (
-                "lineage.resources.Resources.get_genetic_map_HapMapII_GRCh37"
-                if HapMap2
-                else "lineage.resources.Resources.get_genetic_map_1000G_GRCh37"
+            name = "HapMap2" if HapMap2 else "CEU"
+            genetic_map = map_from_frames(
+                name, self._generate_test_genetic_map(**kwargs)
             )
-            genetic_map = self._generate_test_genetic_map(**kwargs)
-            cytoband = self._generate_test_cytoBand_hg19()
-            kg, kgXref = self._generate_test_gene_dfs(test_case=test_case, **kwargs)
-
-            with (
-                patch(
-                    genetic_map_patch,
-                    Mock(return_value=genetic_map),
-                ),
-                patch(
-                    "lineage.resources.Resources.get_cytoBand_hg19",
-                    Mock(return_value=cytoband),
-                ),
-                patch(
-                    "lineage.resources.Resources.get_knownGene_hg19",
-                    Mock(return_value=kg),
-                ),
-                patch(
-                    "lineage.resources.Resources.get_kgXref_hg19",
-                    Mock(return_value=kgXref),
-                ),
-            ):
+            cytobands = self._generate_test_cytoBand_hg19()
+            kg, xref = self._generate_test_gene_dfs(test_case=test_case, **kwargs)
+            provider = FakeResources({name: genetic_map}, cytobands, kg, xref)
+            with patch("lineage.Resources", return_value=provider):
                 f()
 
     def _assert_shared_genes(self, shared_genes, test_case, key="len1"):
@@ -313,16 +298,15 @@ class TestLineage(BaseLineageTestCase):
             self._make_file_exist_assertions("ind1", exist="none", output_dir=tmpdir)
 
     def test_find_shared_dna_invalid_genetic_map(self):
-        self.run_find_shared_dna_test(self._test_find_shared_dna_invalid_genetic_map)
-
-    def _test_find_shared_dna_invalid_genetic_map(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             ln = Lineage(output_dir=tmpdir)
 
             ind1 = self.simulate_snps(ln.create_individual("ind1"))
             ind2 = self.simulate_snps(ln.create_individual("ind2"))
 
-            d = ln.find_shared_dna([ind1, ind2], genetic_map="test")
+            with self.assertLogs("lineage", level="WARNING") as logs:
+                d = ln.find_shared_dna([ind1, ind2], genetic_map="test")
+            assert logs.output == ["WARNING:lineage:Invalid genetic map"]
 
             assert len(d["one_chrom_shared_dna"]) == 0
             assert len(d["two_chrom_shared_dna"]) == 0
@@ -331,8 +315,87 @@ class TestLineage(BaseLineageTestCase):
             assert len(d["one_chrom_discrepant_snps"]) == 0
             assert len(d["two_chrom_discrepant_snps"]) == 0
             self._make_file_exist_assertions(
-                "ind1_ind2", exist="none", output_dir=tmpdir
+                "ind1_ind2", exist="none", genetic_map="test", output_dir=tmpdir
             )
+            assert list(Path(tmpdir).iterdir()) == []
+
+    def test_find_shared_dna_ignores_internal_x_map_labels(self):
+        genetic_map = GeneticMap.from_frames(
+            "HapMap2",
+            {
+                "X_par1": pd.DataFrame(
+                    {"pos": [2_000_000], "rate": [2.0], "map": [0.0]}
+                ),
+                "X": pd.DataFrame({"pos": [3_000_000], "rate": [4.0], "map": [0.0]}),
+                "X_par2": pd.DataFrame(
+                    {"pos": [155_000_000], "rate": [8.0], "map": [0.0]}
+                ),
+            },
+        )
+        bands = pd.DataFrame(
+            {
+                "chrom": ["X"],
+                "start": [0],
+                "end": [155_270_560],
+                "name": ["p11"],
+                "gie_stain": ["gneg"],
+            }
+        )
+        provider = FakeResources({"HapMap2": genetic_map}, cytobands=bands)
+        x_positions = {"X": [2_500_000, 4_000_000, 154_000_000, 155_200_000]}
+        mixed_positions = {
+            **x_positions,
+            "X_par1": [2_100_000, 2_200_000, 2_300_000, 2_400_000],
+            "X_par2": [155_010_000, 155_040_000, 155_070_000, 155_100_000],
+        }
+        # The span covers 0.5 Mb at 2 cM/Mb, 152 Mb at 4 cM/Mb,
+        # and 0.2 Mb at 8 cM/Mb, for 610.6 cM total.
+        expected = pd.DataFrame(
+            {
+                "chrom": ["X"],
+                "start": [2_500_000],
+                "end": [155_200_000],
+                "cMs": [610.6],
+                "snps": [4],
+            },
+            index=pd.Index([1], name="segment"),
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for case, positions in (("x", x_positions), ("mixed", mixed_positions)):
+                output_dir = Path(tmpdir) / case
+                ln = Lineage(output_dir=output_dir)
+                ln._resources = provider
+                markers = [
+                    (chrom, pos)
+                    for chrom, values in positions.items()
+                    for pos in values
+                ]
+                raw = (
+                    pd.DataFrame(
+                        [
+                            (f"rs{i}", chrom, pos, "AG")
+                            for i, (chrom, pos) in enumerate(markers, 1)
+                        ],
+                        columns=["rsid", "chrom", "pos", "genotype"],
+                    )
+                    .to_csv(index=False)
+                    .encode()
+                )
+                first = ln.create_individual("C1", raw)
+                second = ln.create_individual("C2", raw)
+                assert set(first.snps["chrom"]) == set(positions)
+                result = ln.find_shared_dna(
+                    [first, second], cM_threshold=0.01, snp_threshold=2
+                )
+                for key in ("one_chrom_shared_dna", "two_chrom_shared_dna"):
+                    pd.testing.assert_frame_equal(
+                        result[key], expected, check_dtype=False
+                    )
+                for kind in ("one_chrom", "two_chroms"):
+                    (path,) = output_dir.glob(f"shared_dna_{kind}_*.csv")
+                    saved = pd.read_csv(path, comment="#", index_col="segment")
+                    pd.testing.assert_frame_equal(saved, expected, check_dtype=False)
 
     def test_find_shared_dna_two_chrom_shared(self):
         self.run_find_shared_dna_test(self._test_find_shared_dna_two_chrom_shared)
@@ -714,13 +777,12 @@ class TestLineage(BaseLineageTestCase):
             ind1 = self.simulate_snps(ln.create_individual("ind1"))
             ind2 = self.simulate_snps(ln.create_individual("ind2"))
 
-            with patch(
-                "lineage.resources.Resources.get_cytoBand_hg19",
-                Mock(return_value=cytobands),
-            ):
-                return ln.find_shared_dna(
-                    [ind1, ind2], save_output=False, exclude_regions=exclude_regions
-                )
+            ln._resources = FakeResources(
+                cytobands=cytobands, map_provider=ln._resources
+            )
+            return ln.find_shared_dna(
+                [ind1, ind2], save_output=False, exclude_regions=exclude_regions
+            )
 
     def test_find_shared_dna_exclude_regions(self):
         self.run_find_shared_dna_test(self._test_find_shared_dna_exclude_regions)
@@ -810,21 +872,8 @@ class TestLineage(BaseLineageTestCase):
                 assert "8p23.1" in str(cm.exception)
                 assert "(chrom, start, end)" in str(cm.exception)
 
-            # the cytoBand table is empty
-            with patch(
-                "lineage.resources.Resources.get_cytoBand_hg19",
-                Mock(return_value=pd.DataFrame()),
-            ):
-                assert_cytobands_not_available()
-
-            # the cytoBand table couldn't be downloaded, so there's no file to load
-            with (
-                patch(
-                    "lineage.resources.Resources._get_path_cytoBand_hg19",
-                    Mock(return_value=""),
-                ),
-                patch.object(ln._resources, "_cytoBand_hg19", pd.DataFrame()),
-            ):
+            for provider in (FakeResources(), FakeResources(fail_cytobands=True)):
+                ln._resources = provider
                 assert_cytobands_not_available()
 
     def test_find_shared_dna_exclude_regions_one_snp(self):
@@ -947,18 +996,11 @@ class TestLineage(BaseLineageTestCase):
             }
         )
 
-        with (
-            tempfile.TemporaryDirectory() as tmpdir,
-            patch(
-                "lineage.resources.Resources.get_genetic_map_HapMapII_GRCh37",
-                Mock(return_value=genetic_map),
-            ),
-            patch(
-                "lineage.resources.Resources.get_cytoBand_hg19",
-                Mock(return_value=cytobands),
-            ),
-        ):
+        with tempfile.TemporaryDirectory() as tmpdir:
             ln = Lineage(output_dir=tmpdir)
+            ln._resources = FakeResources(
+                {"HapMap2": map_from_frames("HapMap2", genetic_map)}, cytobands
+            )
 
             ind1 = self.get_discordant_snps(ln.create_individual("ind1"), df)
             ind2 = self.get_discordant_snps(ln.create_individual("ind2"), df)
@@ -1105,27 +1147,24 @@ class TestLineage(BaseLineageTestCase):
             chrom="1", pos=(1, 30_000_000), rate=(1.0, 0.0), map_cMs=(0.0, 30.0)
         )
 
-        with patch(
-            "lineage.resources.Resources.get_genetic_map_HapMapII_GRCh37",
-            Mock(return_value=genetic_map),
-        ):
-            ln = Lineage()
-            ind1 = self.get_discordant_snps(ln.create_individual("ind1"), df)
-            ind2 = self.get_discordant_snps(ln.create_individual("ind2"), df)
+        ln = Lineage()
+        ln._resources = FakeResources(
+            {"HapMap2": map_from_frames("HapMap2", genetic_map)}
+        )
+        ind1 = self.get_discordant_snps(ln.create_individual("ind1"), df)
+        ind2 = self.get_discordant_snps(ln.create_individual("ind2"), df)
 
-            # Default 0.75 cM threshold should not emit the 0.1 cM matching run
-            d = ln.find_shared_dna([ind1, ind2], save_output=False)
-            assert len(d["one_chrom_shared_dna"]) == 0
-            assert len(d["two_chrom_shared_dna"]) == 0
+        # Default 0.75 cM threshold should not emit the 0.1 cM matching run
+        d = ln.find_shared_dna([ind1, ind2], save_output=False)
+        assert len(d["one_chrom_shared_dna"]) == 0
+        assert len(d["two_chrom_shared_dna"]) == 0
 
-            # With a lower threshold, the reported cMs should match end - start (~0.1 cM)
-            d_low = ln.find_shared_dna(
-                [ind1, ind2], cM_threshold=0.05, save_output=False
-            )
-            expected_cM = (pos2[-1] - pos2[0]) / 1e6
-            for key in ("one_chrom_shared_dna", "two_chrom_shared_dna"):
-                assert len(d_low[key]) == 1
-                np.testing.assert_allclose(d_low[key].loc[1]["cMs"], expected_cM)
+        # With a lower threshold, the reported cMs should match end - start (~0.1 cM)
+        d_low = ln.find_shared_dna([ind1, ind2], cM_threshold=0.05, save_output=False)
+        expected_cM = (pos2[-1] - pos2[0]) / 1e6
+        for key in ("one_chrom_shared_dna", "two_chrom_shared_dna"):
+            assert len(d_low[key]) == 1
+            np.testing.assert_allclose(d_low[key].loc[1]["cMs"], expected_cM)
 
 
 class TestCreateExampleDatasets(BaseLineageTestCase):
@@ -1134,7 +1173,12 @@ class TestCreateExampleDatasets(BaseLineageTestCase):
     def test_create_example_datasets(self):
         """Test that create_example_datasets generates valid files."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            ln = Lineage(output_dir=tmpdir, resources_dir=tmpdir)
+            prior_dir = Path(tmpdir) / "prior"
+            prior_dir.mkdir()
+            example_dir = Path(tmpdir) / "examples"
+            with chdir(tmpdir):
+                Lineage(resources_dir=prior_dir.name)
+                ln = Lineage(output_dir=tmpdir, resources_dir=example_dir.name)
             paths = ln.create_example_datasets()
 
             # Verify all files created
@@ -1144,4 +1188,6 @@ class TestCreateExampleDatasets(BaseLineageTestCase):
             assert "sibling2" in paths
 
             for key, path in paths.items():
+                assert Path(path).resolve().parent == example_dir.resolve()
                 assert os.path.exists(path), f"File not created for {key}: {path}"
+            assert list(prior_dir.iterdir()) == []
