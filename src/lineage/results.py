@@ -16,9 +16,16 @@ _Parameter: TypeAlias = str | float | int | None | Sequence[str | tuple[str, int
 
 @dataclass(frozen=True, slots=True, init=False, eq=False)
 class SharedDNA:
-    """Candidate shared DNA segments and discrepant loci for the named individuals."""
+    """Candidate shared DNA segments for the named individuals.
+
+    ``callable_cm`` sums the genetic distances between consecutive autosomal
+    positions with complete calls in everyone, after filtering. Intervals
+    crossing an exclusion or exceeding either gap limit contribute nothing.
+    Allele agreement and the segment thresholds do not affect this total.
+    """
 
     individuals: tuple[str, ...]
+    callable_cm: float
     _one_chrom: pd.DataFrame
     _two_chrom: pd.DataFrame
     _discrepant_snps: pd.DataFrame
@@ -35,9 +42,11 @@ class SharedDNA:
         discrepant_snps: pd.DataFrame,
         one_chrom_rsids: pd.Index,
         two_chrom_rsids: pd.Index,
+        callable_cm: float,
         parameters: Mapping[str, _Parameter],
     ) -> None:
         object.__setattr__(self, "individuals", tuple(individuals))
+        object.__setattr__(self, "callable_cm", float(callable_cm))
         object.__setattr__(self, "_one_chrom", _copy_frame(one_chrom))
         object.__setattr__(self, "_two_chrom", _copy_frame(two_chrom))
         object.__setattr__(self, "_discrepant_snps", _copy_frame(discrepant_snps))
@@ -63,7 +72,7 @@ class SharedDNA:
 
     @property
     def discrepant_snps(self) -> pd.DataFrame:
-        """Return each stitched locus once, in input order."""
+        """Return each stitched locus once, in genomic order."""
         return _copy_frame(self._discrepant_snps)
 
     @property
@@ -73,7 +82,7 @@ class SharedDNA:
 
     @property
     def total_cm(self) -> float:
-        """Return the sum of cMs across the one- and two-chromosome tables."""
+        """Sum both tables, counting a two-copy match twice and including X."""
         return float(self._one_chrom["cMs"].sum() + self._two_chrom["cMs"].sum())
 
     def _legacy_rsids(self) -> tuple[pd.Index, pd.Index]:

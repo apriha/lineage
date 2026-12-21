@@ -823,9 +823,16 @@ def _reconcile_asserted_phase(
 
 def _split(identifiers: _Objects) -> _Pieces:
     """Return the non-empty ";"-separated names in each of the distinct identifiers."""
-    several = pd.Series(identifiers, dtype=object).str.contains(";", regex=False)
-    single = np.flatnonzero(~several.to_numpy(dtype=np.bool_))
-    split = np.flatnonzero(several.to_numpy(dtype=np.bool_))
+    several = np.fromiter(
+        (";" in name for name in identifiers), dtype=np.bool_, count=len(identifiers)
+    )
+    if not several.any():
+        each = np.arange(len(identifiers), dtype=np.intp)
+        return _Pieces(
+            each, np.ones_like(each), each, identifiers, _has_colon(identifiers)
+        )
+    single = np.flatnonzero(~several)
+    split = np.flatnonzero(several)
     parts = (
         pd.Series(identifiers[split], index=split, dtype=object)
         .str.split(";")
@@ -837,9 +844,14 @@ def _split(identifiers: _Objects) -> _Pieces:
     name, text = pd.factorize(found[np.argsort(owner, kind="stable")])
     length = np.bincount(owner, minlength=len(identifiers))
     distinct = np.asarray(text, dtype=object)
-    colon = pd.Series(distinct, dtype=object).str.contains(":", regex=False)
     return _Pieces(
-        np.cumsum(length) - length, length, name, distinct, colon.to_numpy(np.bool_)
+        np.cumsum(length) - length, length, name, distinct, _has_colon(distinct)
+    )
+
+
+def _has_colon(names: _Objects) -> _Bools:
+    return np.fromiter(
+        (":" in name for name in names), dtype=np.bool_, count=len(names)
     )
 
 
@@ -856,6 +868,10 @@ def _locus_names(
     Entry i gives locus ``locus[i]``, at position ``pos[i]``, identifier ``ident[i]``.
     """
     length = pieces.length[ident]
+    if len(locus) == n and (locus[1:] > locus[:-1]).all() and (length == 1).all():
+        name = pieces.name[pieces.start[ident]]
+        if not pieces.colon[name].any():
+            return pieces.text[name]
     entry = np.repeat(np.arange(len(ident)), length)
     within = np.arange(len(entry)) - np.repeat(np.cumsum(length) - length, length)
     name = pieces.name[pieces.start[ident][entry] + within]
@@ -954,6 +970,18 @@ def align(
 
 def _union(chrom: str, axes: list[Loci]) -> Loci:
     """Return the sorted union of locus axes, with the names at each position merged."""
+    first = axes[0]
+    if all(
+        axis is first
+        or (
+            np.array_equal(axis.pos, first.pos)
+            and np.array_equal(axis.rsid, first.rsid)
+        )
+        for axis in axes[1:]
+    ) and all(
+        name is None or (":" not in name and ";" not in name) for name in first.rsid
+    ):
+        return Loci(chrom, first.pos, first.rsid)
     pos = np.concatenate([axis.pos for axis in axes])
     rsid = np.concatenate([axis.rsid for axis in axes])
     union, at = np.unique(pos, return_inverse=True)
@@ -972,6 +1000,9 @@ def _union(chrom: str, axes: list[Loci]) -> Loci:
 
 def _placed(loci: Loci, copies: int, calls: _Calls | None) -> _Calls:
     """Return a block on `loci` holding `calls`, if given, and nothing elsewhere."""
+    block_type = _DerivedCalls if isinstance(calls, _DerivedCalls) else _Calls
+    if calls is not None and np.array_equal(calls.loci.pos, loci.pos):
+        return block_type(loci, calls.allowed, calls.phase_set, calls.kinds)
     n = len(loci.pos)
     allowed = np.full(n, _UNRESTRICTED[copies], dtype=np.uint32)
     phase_set = np.full(n, -1, dtype=np.int32)
@@ -981,5 +1012,4 @@ def _placed(loci: Loci, copies: int, calls: _Calls | None) -> _Calls:
         allowed[at] = calls.allowed
         phase_set[at] = calls.phase_set
         kinds[at] = calls.kinds
-    block_type = _DerivedCalls if isinstance(calls, _DerivedCalls) else _Calls
     return block_type(loci, allowed, phase_set, kinds)

@@ -18,7 +18,7 @@ from tests.support.fake_resources import (
     synthetic_genetic_map,
 )
 
-GENETIC_MAP = synthetic_genetic_map()
+GENETIC_MAP = map_from_frames("HapMap2", synthetic_genetic_map())
 MAPPED_CHROMS = [str(chrom) for chrom in range(1, 23)] + ["X"]
 
 
@@ -26,9 +26,7 @@ MAPPED_CHROMS = [str(chrom) for chrom in range(1, 23)] + ["X"]
 def ln():
     """A ``Lineage`` that gets the synthetic genetic map instead of downloading one."""
     lineage = Lineage()
-    lineage._resources = FakeResources(
-        {"HapMap2": map_from_frames("HapMap2", GENETIC_MAP)}
-    )
+    lineage._resources = FakeResources({"HapMap2": GENETIC_MAP})
     return lineage
 
 
@@ -55,34 +53,40 @@ def _in_segments(
     return in_segments
 
 
+def _check_map_lengths(segments):
+    for segment in segments.itertuples():
+        table = GENETIC_MAP.tables[segment.chrom]
+        start_cm, end_cm = np.interp(
+            [segment.start, segment.end], table["pos"], table["map"]
+        )
+        assert segment.cMs == pytest.approx(end_cm - start_cm, abs=1e-6)
+
+
 def test_parent_child(ln):
     parent, child = SyntheticRelatedGenerator(seed=1).generate_parent_child_pair(
         num_snps=100_000
     )
-    ind1 = _create_individual(ln, "parent", parent)
-    ind2 = _create_individual(ln, "child", child)
+    ind1 = _create_individual(ln, "M1", parent)
+    ind2 = _create_individual(ln, "C1", child)
 
     d = ln.find_shared_dna([ind1, ind2], save_output=False)
     one_chrom = d["one_chrom_shared_dna"]
 
-    # one chromosome is shared from the first to the last SNP of each mapped chromosome
-    mapped = parent.loc[parent["chrom"].isin(MAPPED_CHROMS)]
+    # Jointly called autosomal loci and the central non-PAR X span support candidates.
+    mapped = parent.loc[
+        parent["chrom"].isin(MAPPED_CHROMS[:-1])
+        | ((parent["chrom"] == "X") & parent["pos"].between(2_699_521, 154_931_043))
+    ]
     bounds = mapped.groupby("chrom", sort=False)["pos"].agg(["min", "max"])
     assert one_chrom["chrom"].tolist() == MAPPED_CHROMS
     assert one_chrom["start"].tolist() == bounds["min"].tolist()
     assert one_chrom["end"].tolist() == bounds["max"].tolist()
     assert _bounds(one_chrom, "1") == [(23939, 249198353)]
-    assert _bounds(one_chrom, "X") == [(23612, 155189912)]
+    assert _bounds(one_chrom, "X") == [(2706594, 154923686)]
 
-    # so each segment's cMs is the map distance between its first and last SNP; the maps
-    # start at 1 Mb, and SNPs before that are 0 cM apart
-    for segment in one_chrom.itertuples():
-        genetic_map = GENETIC_MAP[segment.chrom]
-        start_cM, end_cM = np.interp(
-            [segment.start, segment.end], genetic_map["pos"], genetic_map["map"]
-        )
-        assert segment.cMs == pytest.approx(end_cM - start_cM, abs=1e-6)
-    assert one_chrom["cMs"].sum() == pytest.approx(3026.74, abs=0.01)
+    _check_map_lengths(one_chrom)
+    assert one_chrom["cMs"].sum() == pytest.approx(3021.3449405, abs=1e-6)
+    assert one_chrom["snps"].sum() == 95_958
 
     assert len(d["two_chrom_shared_dna"]) == 0
     assert len(d["one_chrom_discrepant_snps"]) == 0
@@ -104,19 +108,22 @@ def test_parent_child_discordant_snps(ln):
         base = next(b for b in "ACGT" if b not in parent.loc[rsid, "genotype"])
         child.loc[rsid, "genotype"] = base * 2
 
-    ind1 = _create_individual(ln, "parent", parent)
-    ind2 = _create_individual(ln, "child", child)
+    ind1 = _create_individual(ln, "M1", parent)
+    ind2 = _create_individual(ln, "C1", child)
 
     assert ln.find_discordant_snps(ind1, ind2).index.tolist() == close + isolated
 
-    # shared DNA is stitched across a discordant SNP between runs of more than 0.75 cM,
-    # and the SNP is reported; the 0.61 cM run is dropped, which splits chromosome 1
+    # The 0.88 cM run qualifies for stitching. The shorter run between the
+    # second and third alterations does not.
     d = ln.find_shared_dna([ind1, ind2], save_output=False)
     one_chrom = d["one_chrom_shared_dna"]
-    assert one_chrom["chrom"].tolist() == ["1"] + MAPPED_CHROMS
+    assert one_chrom["chrom"].tolist() == ["1", *MAPPED_CHROMS]
     assert _bounds(one_chrom, "1") == [(23939, 103792931), (105116617, 249198353)]
-    assert one_chrom["cMs"].sum() == pytest.approx(3026.08, abs=0.01)
-    assert d["one_chrom_discrepant_snps"].tolist() == ["rs3299"] + isolated
+    assert _bounds(one_chrom, "2") == [(19962, 243194090)]
+    assert _bounds(one_chrom, "X") == [(2706594, 154923686)]
+    assert one_chrom["cMs"].sum() == pytest.approx(3020.6830975, abs=1e-6)
+    assert one_chrom["snps"].sum() == 95_907
+    assert d["one_chrom_discrepant_snps"].tolist() == [close[0], *isolated]
     assert len(d["two_chrom_shared_dna"]) == 0
     assert len(d["two_chrom_discrepant_snps"]) == 0
 
@@ -127,8 +134,8 @@ def test_siblings(ln):
     )
     # sort one sibling's alleles, as many vendor files do; results don't depend on order
     sib2["genotype"] = sib2["genotype"].map(sorted).str.join("")
-    ind1 = _create_individual(ln, "sibling1", sib1)
-    ind2 = _create_individual(ln, "sibling2", sib2)
+    ind1 = _create_individual(ln, "C1", sib1)
+    ind2 = _create_individual(ln, "C2", sib2)
 
     d = ln.find_shared_dna([ind1, ind2], save_output=False)
     one_chrom = d["one_chrom_shared_dna"]
@@ -140,35 +147,28 @@ def test_siblings(ln):
         + ["10", "11", "12", "13", "14", "15", "16", "17", "19", "X"]
     )
     assert two_chrom["chrom"].tolist() == ["3", "5", "6", "7", "9", "11", "X"]
-    assert one_chrom["cMs"].sum() == pytest.approx(2162.24, abs=0.01)
-    assert two_chrom["cMs"].sum() == pytest.approx(541.09, abs=0.01)
-    for segments in (one_chrom, two_chrom):
-        for segment in segments.itertuples():
-            genetic_map = GENETIC_MAP[segment.chrom]
-            start_cM, end_cM = np.interp(
-                [segment.start, segment.end], genetic_map["pos"], genetic_map["map"]
-            )
-            assert segment.cMs == pytest.approx(end_cM - start_cM, abs=1e-6)
+    assert one_chrom["cMs"].sum() == pytest.approx(2156.771598, abs=1e-6)
+    assert two_chrom["cMs"].sum() == pytest.approx(540.8668555, abs=1e-6)
+    _check_map_lengths(one_chrom)
+    _check_map_lengths(two_chrom)
 
-    assert _bounds(one_chrom, "1") == [(42423995, 89437092), (145698751, 249198353)]
+    assert _bounds(one_chrom, "1") == [(42423995, 89345039), (145731355, 249198353)]
     assert _bounds(one_chrom, "6") == [(10916, 171079397)]
     assert _bounds(two_chrom, "6") == [(10916, 152108725)]
-    # 1127 SNPs, just above the threshold of 1100
+    # 1104 SNPs, just above the threshold of 1100
     assert _bounds(one_chrom, "16") == [(47745, 34301938)]
-    assert one_chrom.loc[one_chrom["chrom"] == "16", "snps"].item() == 1127
+    assert one_chrom.loc[one_chrom["chrom"] == "16", "snps"].item() == 1104
 
     # the generator gives both siblings two X chromosomes, so X is compared like an
     # autosome
     assert [ind1.sex, ind2.sex] == ["Female", "Female"]
-    assert _bounds(one_chrom, "X") == [(23612, 155189912)]
+    assert _bounds(one_chrom, "X") == [(2706594, 154923686)]
     assert _bounds(two_chrom, "X") == [(52456996, 95652535)]
 
     # DNA shared on two chromosomes is also shared on one
     for pos in ["start", "end"]:
         assert _in_segments(two_chrom["chrom"], two_chrom[pos], one_chrom).all()
 
-    # shared DNA on chromosome 19 is stitched across one discordant SNP; all other
-    # discordant SNPs are outside shared DNA
     assert d["one_chrom_discrepant_snps"].tolist() == ["rs87255"]
     assert len(d["two_chrom_discrepant_snps"]) == 0
     discordant = ln.find_discordant_snps(ind1, ind2)

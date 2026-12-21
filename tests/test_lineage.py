@@ -9,6 +9,7 @@ import pandas as pd
 
 from lineage import PILEUP_REGIONS, Lineage
 from lineage.maps import GeneticMap
+from lineage.reconstruction.encoding import encode as _encode
 from tests import BaseLineageTestCase
 from tests.support.fake_resources import FakeResources, map_from_frames
 from tests.test_config import SHARED_GENE_COUNTS
@@ -100,24 +101,14 @@ class TestLineage(BaseLineageTestCase):
         self.run_find_shared_dna_test(
             f,
             chrom="X",
-            pos=(1, 2695340, 154929412, 155270560),
-            rate=(
-                20.837792 / (2695340 / 1e6),
-                180.837755 / ((154929412 - 2695340) / 1e6),
-                0.347344 / ((155270560 - 154929412) / 1e6),
-                0,
-            ),
-            map_cMs=(
-                0.000000,
-                20.837792,
-                20.837792 + 180.837755,
-                20.837792 + 180.837755 + 0.347344,
-            ),
-            test_case="X_chrom_male",
-            txStart1=2400000,
-            txEnd1=2600000,
-            txStart2=150000000,
-            txEnd2=155000000,
+            pos=(2_695_340, 2_699_521, 154_929_412, 155_200_000),
+            rate=(20.0, 1.0, 1.0, 40.0),
+            map_cMs=(20.837792, 0.0, 180.837755, 0.347344),
+            test_case="X_chrom",
+            txStart1=3_000_000,
+            txEnd1=4_000_000,
+            txStart2=150_000_000,
+            txEnd2=154_000_000,
         )
 
     def run_find_shared_dna_test_1000G(self, f):
@@ -143,6 +134,30 @@ class TestLineage(BaseLineageTestCase):
             provider = FakeResources({name: genetic_map}, cytobands, kg, xref)
             with patch("lineage.Resources", return_value=provider):
                 f()
+
+    def _assert_autosomal_segment(
+        self, segments, *, end=111_700_001, snps=11_060, full_cm=140.443968
+    ):
+        segment = segments.loc[1]
+        assert (segment["start"], segment["end"], segment["snps"]) == (
+            10_001,
+            end,
+            snps,
+        )
+        cm = full_cm if self.downloads_enabled else full_cm * (end - 10_001) / (end - 1)
+        np.testing.assert_allclose(segment["cMs"], cm)
+
+    def _assert_x_segment(self, segments, *, end, snps):
+        segment = segments.loc[1]
+        assert (segment["start"], segment["end"], segment["snps"]) == (
+            2_700_001,
+            end,
+            snps,
+        )
+        cm = 180.837755
+        if not self.downloads_enabled:
+            cm *= (154_929_412 - 2_700_001) / (154_929_412 - 2_699_521)
+        np.testing.assert_allclose(segment["cMs"], cm)
 
     def _assert_shared_genes(self, shared_genes, test_case, key="len1"):
         if self.downloads_enabled:
@@ -319,14 +334,95 @@ class TestLineage(BaseLineageTestCase):
             )
             assert list(Path(tmpdir).iterdir()) == []
 
-    def test_find_shared_dna_ignores_internal_x_map_labels(self):
+    def test_find_shared_dna_rejects_duplicate_names(self):
+        ln = Lineage()
+        ln._resources = FakeResources(
+            {"HapMap2": GeneticMap.uniform(chromosomes=["1"])}
+        )
+        first = self.simulate_snps(ln.create_individual("C1"), pos_max=30_000)
+        second = self.simulate_snps(ln.create_individual("C1"), pos_max=30_000)
+        with (
+            patch.object(ln, "_resolve_regions") as resolve,
+            patch.object(ln._resources, "get_genetic_map") as get_map,
+            self.assertRaisesRegex(ValueError, "Duplicate participant name 'C1'"),
+        ):
+            ln.find_shared_dna(
+                [first, second], genetic_map="invalid", save_output=False
+            )
+        resolve.assert_not_called()
+        get_map.assert_not_called()
+
+    def test_find_shared_dna_validates_build_without_remapping(self):
+        ln = Lineage()
+        genetic_map = GeneticMap.uniform(chromosomes=["1"])
+        ln._resources = FakeResources({"HapMap2": genetic_map})
+        first, second = [
+            self.simulate_snps(
+                ln.create_individual(name),
+                pos_max=990_000,
+                pos_step=900,
+                insert_nulls=False,
+            )
+            for name in ("C1", "C2")
+        ]
+        second._snps = second.snps.rename(index=lambda rsid: f"{rsid}-alias")
+        originals = [ind.snps.copy(deep=True) for ind in (first, second)]
+
+        with (
+            patch.object(first, "remap") as first_remap,
+            patch.object(second, "remap") as second_remap,
+            patch.object(
+                ln._resources, "get_genetic_map", wraps=ln._resources.get_genetic_map
+            ) as get_map,
+            patch.object(ln._resources, "get_cytobands") as get_cytobands,
+            patch("lineage._encode", wraps=_encode) as encode,
+        ):
+            for build in (36, 38, 0, None):
+                second._build = build
+                for individuals in ([first, second], [second, first]):
+                    with self.subTest(build=build, first=individuals[0].name):
+                        with self.assertRaisesRegex(ValueError, "C2.*GRCh37"):
+                            ln.find_shared_dna(
+                                individuals,
+                                save_output=False,
+                                exclude_regions=["1p36"],
+                            )
+                        self.assertEqual(first.build, 37)
+                        self.assertEqual(second.build, build)
+                        for ind, original in zip(
+                            (first, second), originals, strict=True
+                        ):
+                            pd.testing.assert_frame_equal(ind.snps, original)
+            get_map.assert_not_called()
+            get_cytobands.assert_not_called()
+            encode.assert_not_called()
+
+            second._build = 37
+            result = ln.find_shared_dna([first, second], save_output=False)
+            for key in ("one_chrom_shared_dna", "two_chrom_shared_dna"):
+                (segment,) = result[key].itertuples()
+                assert (segment.start, segment.end, segment.snps) == (1, 989_101, 1100)
+                self.assertAlmostEqual(segment.cMs, 0.9891)
+            first_remap.assert_not_called()
+            second_remap.assert_not_called()
+            for ind, original in zip((first, second), originals, strict=True):
+                self.assertEqual(ind.build, 37)
+                pd.testing.assert_frame_equal(ind.snps, original)
+
+    def test_find_shared_dna_uses_only_the_non_par_x_map(self):
         genetic_map = GeneticMap.from_frames(
             "HapMap2",
             {
                 "X_par1": pd.DataFrame(
                     {"pos": [2_000_000], "rate": [2.0], "map": [0.0]}
                 ),
-                "X": pd.DataFrame({"pos": [3_000_000], "rate": [4.0], "map": [0.0]}),
+                "X": pd.DataFrame(
+                    {
+                        "pos": [4_000_000, 5_000_000],
+                        "rate": [4.0, 4.0],
+                        "map": [0.0, 1.0],
+                    }
+                ),
                 "X_par2": pd.DataFrame(
                     {"pos": [155_000_000], "rate": [8.0], "map": [0.0]}
                 ),
@@ -342,21 +438,20 @@ class TestLineage(BaseLineageTestCase):
             }
         )
         provider = FakeResources({"HapMap2": genetic_map}, cytobands=bands)
-        x_positions = {"X": [2_500_000, 4_000_000, 154_000_000, 155_200_000]}
+        x_positions = {"X": [2_500_000, 4_000_000, 5_000_000, 155_200_000]}
         mixed_positions = {
             **x_positions,
             "X_par1": [2_100_000, 2_200_000, 2_300_000, 2_400_000],
             "X_par2": [155_010_000, 155_040_000, 155_070_000, 155_100_000],
         }
-        # The span covers 0.5 Mb at 2 cM/Mb, 152 Mb at 4 cM/Mb,
-        # and 0.2 Mb at 8 cM/Mb, for 610.6 cM total.
+        # Only the two non-PAR calls contribute to the 1 cM span.
         expected = pd.DataFrame(
             {
                 "chrom": ["X"],
-                "start": [2_500_000],
-                "end": [155_200_000],
-                "cMs": [610.6],
-                "snps": [4],
+                "start": [4_000_000],
+                "end": [5_000_000],
+                "cMs": [1.0],
+                "snps": [2],
             },
             index=pd.Index([1], name="segment"),
         )
@@ -417,12 +512,8 @@ class TestLineage(BaseLineageTestCase):
             self._assert_shared_genes(d["two_chrom_shared_genes"], "default")
             assert len(d["one_chrom_discrepant_snps"]) == 0
             assert len(d["two_chrom_discrepant_snps"]) == 0
-            np.testing.assert_allclose(
-                d["one_chrom_shared_dna"].loc[1]["cMs"], 140.443968
-            )
-            np.testing.assert_allclose(
-                d["two_chrom_shared_dna"].loc[1]["cMs"], 140.443968
-            )
+            self._assert_autosomal_segment(d["one_chrom_shared_dna"])
+            self._assert_autosomal_segment(d["two_chrom_shared_dna"])
             self._make_file_exist_assertions("ind1_ind2", output_dir=tmpdir)
 
     def test_find_shared_dna_two_chrom_shared_1000G(self):
@@ -445,11 +536,17 @@ class TestLineage(BaseLineageTestCase):
             self._assert_shared_genes(d["two_chrom_shared_genes"], "1000G")
             assert len(d["one_chrom_discrepant_snps"]) == 0
             assert len(d["two_chrom_discrepant_snps"]) == 0
-            np.testing.assert_allclose(
-                d["one_chrom_shared_dna"].loc[1]["cMs"], 63.0402663602
+            self._assert_autosomal_segment(
+                d["one_chrom_shared_dna"],
+                end=43_800_001,
+                snps=4_337,
+                full_cm=63.0402663602,
             )
-            np.testing.assert_allclose(
-                d["two_chrom_shared_dna"].loc[1]["cMs"], 63.0402663602
+            self._assert_autosomal_segment(
+                d["two_chrom_shared_dna"],
+                end=43_800_001,
+                snps=4_337,
+                full_cm=63.0402663602,
             )
             self._make_file_exist_assertions(
                 "ind1_ind2", genetic_map="CEU", output_dir=tmpdir
@@ -476,12 +573,8 @@ class TestLineage(BaseLineageTestCase):
             self._assert_shared_genes(d["two_chrom_shared_genes"], "default")
             assert len(d["one_chrom_discrepant_snps"]) == 0
             assert len(d["two_chrom_discrepant_snps"]) == 0
-            np.testing.assert_allclose(
-                d["one_chrom_shared_dna"].loc[1]["cMs"], 140.443968
-            )
-            np.testing.assert_allclose(
-                d["two_chrom_shared_dna"].loc[1]["cMs"], 140.443968
-            )
+            self._assert_autosomal_segment(d["one_chrom_shared_dna"])
+            self._assert_autosomal_segment(d["two_chrom_shared_dna"])
             self._make_file_exist_assertions("ind1_ind2_ind3", output_dir=tmpdir)
 
     def test_find_shared_dna_two_chrom_shared_no_output(self):
@@ -504,12 +597,8 @@ class TestLineage(BaseLineageTestCase):
             self._assert_shared_genes(d["two_chrom_shared_genes"], "default")
             assert len(d["one_chrom_discrepant_snps"]) == 0
             assert len(d["two_chrom_discrepant_snps"]) == 0
-            np.testing.assert_allclose(
-                d["one_chrom_shared_dna"].loc[1]["cMs"], 140.443968
-            )
-            np.testing.assert_allclose(
-                d["two_chrom_shared_dna"].loc[1]["cMs"], 140.443968
-            )
+            self._assert_autosomal_segment(d["one_chrom_shared_dna"])
+            self._assert_autosomal_segment(d["two_chrom_shared_dna"])
             self._make_file_exist_assertions(
                 "ind1_ind2", exist="none", output_dir=tmpdir
             )
@@ -534,9 +623,7 @@ class TestLineage(BaseLineageTestCase):
             assert len(d["two_chrom_shared_genes"]) == 0
             assert len(d["one_chrom_discrepant_snps"]) == 0
             assert len(d["two_chrom_discrepant_snps"]) == 0
-            np.testing.assert_allclose(
-                d["one_chrom_shared_dna"].loc[1]["cMs"], 140.443968
-            )
+            self._assert_autosomal_segment(d["one_chrom_shared_dna"])
             self._make_file_exist_assertions(
                 "ind1_ind2", exist="one_chrom", output_dir=tmpdir
             )
@@ -564,9 +651,7 @@ class TestLineage(BaseLineageTestCase):
             assert len(d["two_chrom_shared_genes"]) == 0
             assert len(d["one_chrom_discrepant_snps"]) == 0
             assert len(d["two_chrom_discrepant_snps"]) == 0
-            np.testing.assert_allclose(
-                d["one_chrom_shared_dna"].loc[1]["cMs"], 140.443968
-            )
+            self._assert_autosomal_segment(d["one_chrom_shared_dna"])
             self._make_file_exist_assertions(
                 "ind1_ind2_ind3", exist="one_chrom", output_dir=tmpdir
             )
@@ -597,21 +682,20 @@ class TestLineage(BaseLineageTestCase):
 
             d = ln.find_shared_dna([ind1, ind2], shared_genes=True)
 
-            assert len(d["one_chrom_shared_dna"]) == 1  # PAR1, non-PAR, PAR2
-            assert len(d["two_chrom_shared_dna"]) == 1  # PAR1
+            assert len(d["one_chrom_shared_dna"]) == 1
+            assert len(d["two_chrom_shared_dna"]) == 0
             self._assert_shared_genes(
-                d["one_chrom_shared_genes"], "X_chrom_male", key="len2"
+                d["one_chrom_shared_genes"], "X_chrom", key="len2"
             )
-            self._assert_shared_genes(d["two_chrom_shared_genes"], "X_chrom_male")
+            assert d["two_chrom_shared_genes"].empty
             assert len(d["one_chrom_discrepant_snps"]) == 0
             assert len(d["two_chrom_discrepant_snps"]) == 0
-            np.testing.assert_allclose(
-                d["one_chrom_shared_dna"].loc[1]["cMs"], 202.022891, rtol=1e-5
+            self._assert_x_segment(
+                d["one_chrom_shared_dna"], end=154_931_001, snps=150_725
             )
-            np.testing.assert_allclose(
-                d["two_chrom_shared_dna"].loc[1]["cMs"], 20.837792, rtol=1e-3
+            self._make_file_exist_assertions(
+                "ind1_ind2", exist="one_chrom", output_dir=tmpdir
             )
-            self._make_file_exist_assertions("ind1_ind2", output_dir=tmpdir)
 
     def test_find_shared_dna_X_chrom_two_individuals_female(self):
         self.run_find_shared_dna_test_X(
@@ -637,54 +721,52 @@ class TestLineage(BaseLineageTestCase):
 
             d = ln.find_shared_dna([ind1, ind2], shared_genes=True)
 
-            assert len(d["one_chrom_shared_dna"]) == 1  # PAR1, non-PAR, PAR2
-            assert len(d["two_chrom_shared_dna"]) == 1  # PAR1, non-PAR, PAR2
-            self._assert_shared_genes(d["one_chrom_shared_genes"], "X_chrom_female")
+            assert len(d["one_chrom_shared_dna"]) == 1
+            assert len(d["two_chrom_shared_dna"]) == 1
             self._assert_shared_genes(
-                d["two_chrom_shared_genes"], "X_chrom_female", key="len2"
+                d["one_chrom_shared_genes"], "X_chrom", key="len2"
+            )
+            self._assert_shared_genes(
+                d["two_chrom_shared_genes"], "X_chrom", key="len2"
             )
             assert len(d["one_chrom_discrepant_snps"]) == 0
             assert len(d["two_chrom_discrepant_snps"]) == 0
-            np.testing.assert_allclose(
-                d["one_chrom_shared_dna"].loc[1]["cMs"], 202.022891, rtol=1e-5
+            self._assert_x_segment(
+                d["one_chrom_shared_dna"], end=154_930_001, snps=15_073
             )
-            np.testing.assert_allclose(
-                d["two_chrom_shared_dna"].loc[1]["cMs"], 202.022891, rtol=1e-5
+            self._assert_x_segment(
+                d["two_chrom_shared_dna"], end=154_930_001, snps=15_073
             )
             self._make_file_exist_assertions("ind1_ind2", output_dir=tmpdir)
 
-    def test_find_shared_dna_two_chrom_shared_discrepant_snps(self):
+    def test_find_shared_dna_stitches_isolated_two_copy_errors(self):
         self.run_find_shared_dna_test(
-            self._test_find_shared_dna_two_chrom_shared_discrepant_snps
+            self._test_find_shared_dna_stitches_isolated_two_copy_errors
         )
 
-    def _test_find_shared_dna_two_chrom_shared_discrepant_snps(self):
+    def _test_find_shared_dna_stitches_isolated_two_copy_errors(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             ln = Lineage(output_dir=tmpdir)
 
-            # simulate discrepant SNPs so that stitching of adjacent shared DNA segments is performed
-            ind1 = self.simulate_snps(ln.create_individual("ind1"))
-            ind2 = self.simulate_snps(
-                ln.create_individual("ind2"),
+            # Each altered call keeps one allele in common.
+            first = self.simulate_snps(ln.create_individual("C1"))
+            second = self.simulate_snps(
+                ln.create_individual("C2"),
                 complement_genotype_one_chrom=True,
                 complement_snp_step=5000,
             )
 
-            d = ln.find_shared_dna([ind1, ind2], shared_genes=True)
+            d = ln.find_shared_dna([first, second], shared_genes=True)
 
             assert len(d["one_chrom_shared_dna"]) == 1
             assert len(d["two_chrom_shared_dna"]) == 1
             self._assert_shared_genes(d["one_chrom_shared_genes"], "default")
             self._assert_shared_genes(d["two_chrom_shared_genes"], "default")
-            assert len(d["one_chrom_discrepant_snps"]) == 0
-            assert len(d["two_chrom_discrepant_snps"]) == 2
-            np.testing.assert_allclose(
-                d["one_chrom_shared_dna"].loc[1]["cMs"], 140.443968
-            )
-            np.testing.assert_allclose(
-                d["two_chrom_shared_dna"].loc[1]["cMs"], 140.443968
-            )
-            self._make_file_exist_assertions("ind1_ind2", output_dir=tmpdir)
+            assert d["one_chrom_discrepant_snps"].empty
+            assert d["two_chrom_discrepant_snps"].tolist() == ["rs5001", "rs10001"]
+            self._assert_autosomal_segment(d["one_chrom_shared_dna"])
+            self._assert_autosomal_segment(d["two_chrom_shared_dna"], snps=11_058)
+            self._make_file_exist_assertions("C1_C2", output_dir=tmpdir)
 
     def test_find_shared_dna_no_shared_dna(self):
         self.run_find_shared_dna_test(self._test_find_shared_dna_no_shared_dna)
@@ -746,10 +828,6 @@ class TestLineage(BaseLineageTestCase):
         np.testing.assert_array_equal(
             Lineage._no_shared_allele(alleles1, alleles2),
             [False, True, False, False, True, False, False, True],
-        )
-        np.testing.assert_array_equal(
-            Lineage._same_genotype(alleles1, alleles2),
-            [True, False, False, True, False, False, True, False],
         )
         np.testing.assert_array_equal(
             Lineage._is_discordant(genotypes1, genotypes2),
@@ -834,6 +912,7 @@ class TestLineage(BaseLineageTestCase):
             ("1", 0, 52000000),
             ("1", 52000000, 50000000),
             ("1", True, 52000000),
+            ("1", np.timedelta64(500_001, "ns"), np.timedelta64(500_001, "ns")),
         ]:
             with self.assertRaises(ValueError) as cm:
                 self._find_shared_dna_exclude_regions([region])
@@ -856,6 +935,13 @@ class TestLineage(BaseLineageTestCase):
         with self.assertRaises(TypeError) as cm:
             self._find_shared_dna_exclude_regions(None)
         assert "None" in str(cm.exception)
+
+    def test_find_shared_dna_rejects_fractional_cytoband(self):
+        bands = pd.DataFrame(
+            {"chrom": ["1"], "name": ["p36"], "start": [9.5], "end": [10.5]}
+        )
+        with self.assertRaisesRegex(ValueError, "Invalid region: '1p36'"):
+            self._find_shared_dna_exclude_regions(["1p36"], bands)
 
     def test_find_shared_dna_exclude_regions_no_cytobands(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -885,10 +971,10 @@ class TestLineage(BaseLineageTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ln = Lineage(output_dir=tmpdir)
 
-            ind1 = self.simulate_snps(ln.create_individual("ind1"))
-            ind2 = self.simulate_snps(ln.create_individual("ind2"))
+            ind1 = self.simulate_snps(ln.create_individual("C1"))
+            ind2 = self.simulate_snps(ln.create_individual("C2"))
 
-            # a discordant SNP at position 20000001, so adjacent segments are stitched
+            # An isolated contradiction can stitch. The excluded SNP remains a break.
             ind2._snps.loc["rs2001", "genotype"] = "CC"
 
             # the region contains only the SNP at position 50000001
@@ -898,14 +984,14 @@ class TestLineage(BaseLineageTestCase):
                 exclude_regions=[("1", 50000001, 50000001)],
             )
 
-            # the shared DNA segment is stitched across the discordant SNP, but it's split at
-            # the SNP in the region, which isn't reported as discrepant
             for key in ["one_chrom", "two_chrom"]:
                 shared_dna = d[f"{key}_shared_dna"]
-                assert len(shared_dna) == 2
-                assert shared_dna.loc[1]["start"] == 1
-                assert shared_dna.loc[1]["end"] == 49990001
-                assert shared_dna.loc[2]["start"] == 50010001
+                assert list(
+                    shared_dna[["start", "end"]].itertuples(index=False, name=None)
+                ) == [
+                    (10_001, 49_990_001),
+                    (50_010_001, 111_700_001),
+                ]
                 assert d[f"{key}_discrepant_snps"].tolist() == ["rs2001"]
 
     def test_find_shared_dna_exclude_regions_band_start(self):
@@ -1050,8 +1136,7 @@ class TestLineage(BaseLineageTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ln = Lineage(output_dir=tmpdir)
 
-            # complemented genotypes are A/T SNPs, which are found as discrepant SNPs unless
-            # strand-ambiguous SNPs are excluded
+            # Strand filtering removes the altered A/T calls before compatibility is tested.
             ind1 = self.simulate_snps(ln.create_individual("ind1"))
             ind2 = self.simulate_snps(
                 ln.create_individual("ind2"),
@@ -1079,26 +1164,26 @@ class TestLineage(BaseLineageTestCase):
 
             # AA and TT can't be distinguished from a strand flip, so the SNP is
             # strand-ambiguous even though the genotypes differ
-            ind1 = self.simulate_snps(ln.create_individual("ind1"))
-            ind2 = self.simulate_snps(ln.create_individual("ind2"))
+            ind1 = self.simulate_snps(ln.create_individual("C1"))
+            ind2 = self.simulate_snps(ln.create_individual("C2"))
             ind2._snps.loc["rs5001", "genotype"] = "TT"
 
-            # by default, segments are stitched across the SNP, which is discrepant
+            # The evaluated contradiction is stitched without adding support.
             d = ln.find_shared_dna([ind1, ind2], save_output=False)
 
-            assert len(d["one_chrom_shared_dna"]) == 1
-            assert len(d["two_chrom_shared_dna"]) == 1
-            assert d["one_chrom_discrepant_snps"].tolist() == ["rs5001"]
-            assert d["two_chrom_discrepant_snps"].tolist() == ["rs5001"]
+            for key in ("one_chrom", "two_chrom"):
+                assert len(d[f"{key}_shared_dna"]) == 1
+                self._assert_autosomal_segment(d[f"{key}_shared_dna"], snps=11_059)
+                assert d[f"{key}_discrepant_snps"].tolist() == ["rs5001"]
 
             d = ln.find_shared_dna(
                 [ind1, ind2], save_output=False, exclude_strand_ambiguous=True
             )
 
-            assert len(d["one_chrom_shared_dna"]) == 1
-            assert len(d["two_chrom_shared_dna"]) == 1
-            assert len(d["one_chrom_discrepant_snps"]) == 0
-            assert len(d["two_chrom_discrepant_snps"]) == 0
+            for key in ("one_chrom", "two_chrom"):
+                assert len(d[f"{key}_shared_dna"]) == 1
+                self._assert_autosomal_segment(d[f"{key}_shared_dna"], snps=11_059)
+                assert d[f"{key}_discrepant_snps"].empty
 
     def test_find_discordant_snps_exclude_strand_ambiguous(self):
         ln = Lineage()
