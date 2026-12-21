@@ -61,31 +61,26 @@ names will be included in the filenames and plot titles using the same conventio
 :::
 
 :::{note}
-Genetic maps do not have recombination rates for the Y chromosome since the Y
-chromosome does not recombine. Therefore, shared DNA will not be shown on the Y
-chromosome.
+The comparison covers mapped autosomes and the parts of X outside the
+pseudoautosomal regions. X requires known sex for everyone and a map that
+includes X. A one-copy X can support only a one-copy match.
 :::
 
 ### shared_dna_\<name1\>_\<name2\>_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.png
-This plot illustrates shared DNA (i.e., no shared DNA, shared DNA on one chromosome, and shared
-DNA on both chromosomes). The centromere for each chromosome is also detailed. Two examples of
-this plot are shown below.
+The plot shows shared DNA segments and centromeres. In these examples,
+“No shared DNA” means that no match passed both thresholds. A gap
+can reflect missing calls, sparse markers, exclusions or mismatches.
 
 ![Shared DNA plot example 1](https://raw.githubusercontent.com/apriha/lineage/main/docs/images/shared_dna_Parent_Child_0p75cM_1100snps_GRCh37_HapMap2.png)
 
-In the above plot, note that the two individuals only share DNA on one chromosome. In this plot,
-the larger regions where "No shared DNA" is indicated are due to SNPs not being available in
-those regions (i.e., SNPs were not tested in those regions).
+The parent and child show long runs compatible with sharing one copy.
 
 ![Shared DNA plot example 2](https://raw.githubusercontent.com/apriha/lineage/main/docs/images/shared_dna_Sibling1_Sibling2_0p75cM_1100snps_GRCh37_CEU.png)
 
-In the above plot, the areas where "No shared DNA" is indicated are the regions where SNPs were
-not tested or where DNA is not shared. The areas where "One chromosome shared" is indicated are
-regions where the individuals share DNA on one chromosome. The areas where "Two chromosomes
-shared" is indicated are regions where the individuals share DNA on both chromosomes in the pair
-(i.e., the individuals inherited the same DNA from their father and mother for those regions).
-Note that the regions where DNA is shared on both chromosomes is a subset of the regions where
-one chromosome is shared.
+For siblings, some regions also have matching genotypes on both copies.
+Those regions contribute to both segment tables. Each table counts only
+the SNPs that support its match. A segment can span missing calls or an
+isolated discrepancy without counting them.
 
 (shared-dna-one-chrom)=
 ### shared_dna_one_chrom_\<name1\>\_\<name2\>\_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.csv
@@ -98,7 +93,7 @@ If DNA is shared on one chromosome, a CSV file details the shared segments of DN
 | start | Start position of matching DNA segment |
 | end | End position of matching DNA segment |
 | cMs | CentiMorgans of matching DNA segment |
-| snps | Number of SNPs in matching DNA segment |
+| snps | Number of called SNPs supporting the segment |
 
 (shared-dna-two-chroms)=
 ### shared_dna_two_chroms_\<name1\>\_\<name2\>\_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.csv
@@ -111,13 +106,13 @@ If DNA is shared on two chromosomes, a CSV file details the shared segments of D
 | start | Start position of matching DNA segment on each chromosome |
 | end | End position of matching DNA segment on each chromosome |
 | cMs | CentiMorgans of matching DNA segment on each chromosome |
-| snps | Number of SNPs in matching DNA segment on each chromosome |
+| snps | Number of called SNPs supporting the segment on each chromosome |
 
 ## Find Shared Genes
-Shared genes (with the *same genetic variations*) between two or more individuals can be
-identified with {meth}`~lineage.Lineage.find_shared_dna`, with the parameter `shared_genes=True`.
-In addition to the outputs produced by [Find Shared DNA](#find-shared-dna), up to two additional CSV files are
-output that detail the shared genes when `save_output=True`.
+Use `shared_genes=True` with {meth}`~lineage.Lineage.find_shared_dna` to include
+gene annotations. Each row describes a transcript that falls entirely within
+a shared DNA segment. With `save_output=True`, the analysis writes up to two
+additional CSV files.
 
 In the filenames below, `name1` is the name of the first
 {class}`~lineage.individual.Individual` and `name2` is the name of the second
@@ -127,8 +122,8 @@ convention.)
 
 (shared-genes-one-chrom)=
 ### shared_genes_one_chrom_\<name1\>\_\<name2\>\_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.csv
-If DNA is shared on one chromosome, this file details the genes shared between the individuals
-on at least one chromosome; these genes are located in the shared DNA segments specified in
+This file lists transcripts within the segments compatible with sharing
+at least one copy in
 [shared_dna_one_chrom_\<name1\>\_\<name2\>\_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.csv](shared-dna-one-chrom).
 
 | Column* | Description* |
@@ -147,8 +142,8 @@ on at least one chromosome; these genes are located in the shared DNA segments s
 [UCSC Table Browser](http://genome.ucsc.edu/cgi-bin/hgTables)
 
 ### shared_genes_two_chroms_\<name1\>\_\<name2\>\_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.csv
-If DNA is shared on both chromosomes in a pair, this file details the genes shared between the
-individuals on both chromosomes; these genes are located in the shared DNA segments specified in
+This file lists transcripts within the segments compatible with sharing
+both copies in
 [shared_dna_two_chroms_\<name1\>\_\<name2\>\_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.csv](shared-dna-two-chroms).
 
 The file has the same columns as [shared_genes_one_chrom_\<name1\>\_\<name2\>\_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.csv](shared-genes-one-chrom).

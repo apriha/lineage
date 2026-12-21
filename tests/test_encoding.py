@@ -3140,3 +3140,35 @@ def test_origin_may_be_known_throughout_a_phase_set():
         [[1, 2, 3], [1, 2, 3], [1, 0, 0]],
     )
     assert calls.kinds[:, 2].tolist() == [3, 3, 0]
+
+
+@pytest.mark.parametrize(
+    ("left_names", "right_names", "expected"),
+    [
+        (("rs1", None), ("rs1", None), ["rs1", None]),
+        (("rs2", None), ("rs1", None), ["rs1;rs2", None]),
+        (("rs2;rs1", "1:200"), ("rs2;rs1", "1:200"), ["rs1;rs2", None]),
+    ],
+)
+def test_align_equivalent_positions_preserve_calls_and_normalize_names(
+    left_names, right_names, expected
+):
+    first = block("1", [100, 200], left_names, [AG, CC], [OBSERVED] * 2)
+    second = block("1", [100, 200], right_names, [GG, TT], [OBSERVED] * 2)
+    result = align(
+        {"C1": {"1": first}, "C2": {"1": second}},
+        sexes={"C1": Sex.FEMALE, "C2": Sex.FEMALE},
+    )
+    left, right = result["C1"]["1"], result["C2"]["1"]
+    assert left.loci is right.loci
+    assert left.loci.rsid.tolist() == expected
+    for original, aligned in ((first, left), (second, right)):
+        for name in ("allowed", "phase_set", "kinds"):
+            np.testing.assert_array_equal(
+                getattr(aligned, name), getattr(original, name)
+            )
+            assert_read_only(getattr(aligned, name))
+        for name in ("pos", "rsid"):
+            assert not np.shares_memory(
+                getattr(aligned.loci, name), getattr(original.loci, name)
+            )

@@ -19,15 +19,17 @@ from snps.utils import Parallelizer, create_dir, save_df_as_csv
 from lineage.exceptions import LineageError as _LineageError
 from lineage.generator import SyntheticRelatedGenerator as SyntheticRelatedGenerator
 from lineage.individual import Individual
+from lineage.reconstruction.encoding import align as _align
+from lineage.reconstruction.encoding import encode as _encode
 from lineage.resources import ResourceProvider as _ResourceProvider
 from lineage.resources import Resources, _UnknownMap
 from lineage.shared_dna import (
     _ExcludeRegions,
+    _exclusion_bounds,
     _get_alleles,
     _is_strand_ambiguous,
     _keep_strand_unambiguous,
     _no_shared_allele,
-    _same_genotype,
 )
 from lineage.shared_dna import (
     find_shared_dna as _find_shared_dna,
@@ -279,52 +281,41 @@ class Lineage:
         exclude_regions=(),
         exclude_strand_ambiguous=False,
     ):
-        """Find the shared DNA between individuals.
+        """Find shared DNA segments between individuals.
 
-        Computes the genetic distance in centiMorgans (cMs) between SNPs using the specified genetic
-        map. Applies thresholds to determine the shared DNA. Plots shared DNA. Optionally determines
-        shared genes (i.e., genes transcribed from the shared DNA).
+        The ``one_chrom_shared_dna`` table lists segments where each pair shares
+        at least one allele. The ``two_chrom_shared_dna`` table lists segments
+        where everyone has the same two alleles. A two-copy match can fall
+        within a longer segment in ``one_chrom_shared_dna``.
 
-        All output is saved to the output directory as `CSV` or `PNG` files.
+        Optionally list genes within the segments and save CSV files and a plot.
 
         Notes
         -----
-        The code is commented throughout to help describe the algorithm and its operation.
+        Matching alleles can reflect shared ancestry or occur by chance.
 
-        To summarize, the algorithm first computes the genetic distance in cMs between SNPs
-        common to all individuals using the specified genetic map.
-
-        Then, individuals are compared for whether they share one or two alleles for each SNP in
-        common; in this manner, where all individuals share one chromosome, for example, there
-        will be several SNPs in a row where at least one allele is shared between individuals for
-        each SNP. The ``cM_threshold`` is then applied to each of these "matching segments" to
-        determine whether the segment could be a potential shared DNA segment (i.e., whether each
-        segment has a cM value greater than the threshold).
-
-        The matching segments that passed the ``cM_threshold`` are then checked to see if they
-        are adjacent to another matching segment, and if so, the segments are stitched together,
-        and the single SNP separating the segments is flagged as potentially discrepant. (This
-        means that multiple smaller matching segments passing the ``cM_threshold`` could be
-        stitched, identifying the SNP between each segment as discrepant.) Segments are not
-        stitched across a SNP in an excluded region (see ``exclude_regions``).
-
-        Next, the ``snp_threshold`` is applied to each segment to ensure there are enough SNPs in
-        the segment and the segment is not only a few SNPs in a region with a high recombination
-        rate; for each segment that passes this test, we have a segment of shared DNA, and the
-        total cMs for this segment are computed.
-
-        Finally, discrepant SNPs are checked to ensure that only SNPs internal to a shared DNA
-        segment are reported as discrepant (i.e., don't report a discrepant SNP if it was part of a
-        segment that didn't pass the ``snp_threshold``). Currently, no action other than reporting
-        is taken on discrepant SNPs.
+        A SNP supports a segment only when everyone has a complete call
+        and each pair matches at that position.
+        Runs on either side of a single disagreement join when each meets the
+        cM minimum and the flanking matches are within 1 cM and 1,000,000 bp.
+        These gap limits apply to all successive supporting SNPs. Excluded
+        intervals always split runs. Only supporting SNPs count toward the
+        minimum after joining. Both thresholds are inclusive, with an absolute
+        1e-9 cM tolerance for genetic distances. A positive cM
+        threshold requires a positive span. Length is measured between the first and
+        last supporting SNP by interpolation of the genetic map. X comparisons require
+        known sex for every participant and exclude both pseudoautosomal regions.
+        A two-copy match on X requires two X copies in every participant.
+        The comparison requires forward-strand GRCh37 calls.
 
         Parameters
         ----------
         individuals : iterable of Individuals
+            two or more individuals with distinct names
         cM_threshold : float
-            minimum centiMorgans for each shared DNA segment
+            minimum centiMorgans for each run before joining
         snp_threshold : int
-            minimum SNPs for each shared DNA segment
+            minimum number of supporting SNPs per segment
         shared_genes : bool
             determine shared genes
         save_output : bool
@@ -340,9 +331,8 @@ class Lineage:
             Note that shared DNA is not computed on the X chromosome with the 1000 Genomes
             Project genetic maps since the X chromosome is not included in these genetic maps.
         exclude_regions : iterable of str or tuple
-            regions where SNPs never match, so shared DNA segments are split at these regions
-            and SNPs in them are not reported as discrepant. A region has no effect unless it
-            contains a SNP common to all individuals. Each region is a cytoband (e.g.,
+            intervals that split segments, including intervals without assayed
+            SNPs. Each region is a cytoband (e.g.,
             ``"8p23.1"``, or ``"6p21.3"`` for all of its sub-bands), resolved with the UCSC
             cytoBand table for Build 37, or a ``(chrom, start, end)`` tuple of 1-based,
             inclusive Build 37 positions (a ``"chr"`` prefix is allowed).
@@ -358,20 +348,26 @@ class Lineage:
         Returns
         -------
         dict
-            dict with the following items:
+            Segment tables, optional gene annotations and discrepancy indexes.
 
             one_chrom_shared_dna (pandas.DataFrame)
-                segments of shared DNA on one chromosome
+                segments with at least one matching allele per pair
             two_chrom_shared_dna (pandas.DataFrame)
-                segments of shared DNA on two chromosomes
+                segments with matching diploid genotypes
             one_chrom_shared_genes (pandas.DataFrame)
-                shared genes on one chromosome
+                genes within ``one_chrom_shared_dna`` segments, if requested
             two_chrom_shared_genes (pandas.DataFrame)
-                shared genes on two chromosomes
+                genes within ``two_chrom_shared_dna`` segments, if requested
             one_chrom_discrepant_snps (pandas.Index)
-                discrepant SNPs discovered while finding shared DNA on one chromosome
+                rsIDs of discrepancies bridged in ``one_chrom_shared_dna``
             two_chrom_discrepant_snps (pandas.Index)
-                discrepant SNPs discovered while finding shared DNA on two chromosomes
+                rsIDs of discrepancies bridged in ``two_chrom_shared_dna``
+
+        Raises
+        ------
+        ValueError
+            If names are duplicated or a participant has an unknown build or a build
+            other than 37.
 
         References
         ----------
@@ -393,11 +389,18 @@ class Lineage:
         one_chrom_discrepant_snps = pd.Index([])
         two_chrom_discrepant_snps = pd.Index([])
 
-        # resolve regions first, so invalid regions fail fast
-        exclude_regions = self._resolve_regions(exclude_regions)
+        if len(individuals) >= 2:
+            names: set[str] = set()
+            for ind in individuals:
+                if ind.name in names:
+                    raise ValueError(f"Duplicate participant name {ind.name!r}")
+                names.add(ind.name)
+                if ind.build != 37:
+                    raise ValueError(
+                        f"{ind.name!r} has genome build {ind.build!r}. Supply GRCh37 SNP input."
+                    )
 
-        # ensure that all individuals have SNPs that are mapped relative to Build 37
-        self._remap_snps_to_GRCh37(individuals)
+        exclude_regions = self._resolve_regions(exclude_regions)
 
         # return if there aren't enough individuals to compare
         if len(individuals) < 2:
@@ -432,21 +435,17 @@ class Lineage:
             filters.append(_ExcludeRegions(tuple(exclude_regions)))
 
         sex_by_label = {"Male": _Sex.MALE, "Female": _Sex.FEMALE}
-        sexes: list[_Sex | None] = [None] * len(individuals)
-        # Sex detection scans the SNPs, and one male is enough to constrain X matching.
-        for i, ind in enumerate(individuals):
-            sex = sex_by_label.get(ind.sex)
-            sexes[i] = sex
-            if sex is _Sex.MALE:
-                break
-
+        sexes = {ind.name: sex_by_label.get(ind.sex) for ind in individuals}
+        people = {
+            ind.name: _encode(ind.snps, sex=sexes[ind.name])[0] for ind in individuals
+        }
         result = _find_shared_dna(
-            [ind.snps for ind in individuals],
-            [ind.name for ind in individuals],
-            sexes,
+            _align(people, sexes=sexes),
             resolved_map,
             cm_threshold=cM_threshold,
             snp_threshold=snp_threshold,
+            max_gap_cm=1.0,
+            max_gap_bp=1_000_000,
             filters=filters,
         )
         one_chrom_shared_dna = result.one_chrom
@@ -619,7 +618,6 @@ class Lineage:
 
     _get_alleles = staticmethod(_get_alleles)
     _no_shared_allele = staticmethod(_no_shared_allele)
-    _same_genotype = staticmethod(_same_genotype)
     _is_strand_ambiguous = staticmethod(_is_strand_ambiguous)
 
     @classmethod
@@ -706,17 +704,10 @@ class Lineage:
 
                 chrom = str(chrom).removeprefix("chr")
 
-                if (
-                    chrom not in chroms
-                    or not all(
-                        isinstance(pos, (int, np.integer)) and not isinstance(pos, bool)
-                        for pos in (start, end)
-                    )
-                    or not 0 < start <= end
-                ):
+                if chrom not in chroms:
                     raise ValueError(f"Invalid region: {region!r}")
 
-                resolved.append((chrom, start, end))
+                resolved.append((chrom, *_exclusion_bounds(start, end, region)))
                 continue
 
             match = re.fullmatch(r"(\d+|X|Y)([pq][\d.]*)", region)
@@ -746,7 +737,19 @@ class Lineage:
                 raise ValueError(f"Cytoband not found: {region}")
 
             # cytoBand starts are 0-based and ends are 1-based, so add 1 to the start
-            resolved.append((match[1], bands["start"].min() + 1, bands["end"].max()))
+            bounds = [
+                _exclusion_bounds(start, end, region, zero_based_start=True)
+                for start, end in bands[["start", "end"]].itertuples(
+                    index=False, name=None
+                )
+            ]
+            resolved.append(
+                (
+                    match[1],
+                    min(start for start, _ in bounds),
+                    max(end for _, end in bounds),
+                )
+            )
 
         return resolved
 

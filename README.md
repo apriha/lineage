@@ -21,13 +21,13 @@ tools for analyzing and exploring genetic relationships 🧬
   [HapMap Project](https://www.genome.gov/10001688/international-hapmap-project/) and
   [1000 Genomes Project](https://www.internationalgenome.org)
 - Compute centiMorgans (cMs) of shared DNA with configurable thresholds
-- Detect IBD1 (half-identical) and IBD2 (fully identical) regions
+- Find regions where relatives match on one or both copies of a chromosome
 - Visualize shared DNA segments across all chromosomes
 - Find discordant SNPs inconsistent with Mendelian inheritance patterns
 
 ### Shared Gene Analysis
-- Identify genes shared between individuals with the same genetic variations
-- Determine which genes produce the same proteins across related individuals
+- Identify genes within shared DNA segments
+- Export gene symbols, transcript locations, descriptions, and protein IDs to CSV
 
 ### Synthetic Data Generation
 - Generate realistic synthetic genotype data for related individuals
@@ -106,8 +106,8 @@ Compute shared DNA segments and generate a visualization:
 >>> results = l.find_shared_dna([parent, child])  # doctest: +SKIP
 ```
 
-For parent-child relationships, all shared DNA appears on one chromosome only (IBD1),
-representing the chromosome inherited from that parent (~3400-3700 cM total):
+A parent and child share one copy of each autosome (IBD1). On the default
+HapMap II map, that spans about 3,546 cM. The blue bars show where their DNA matches.
 
 ![Parent-Child shared DNA](https://raw.githubusercontent.com/apriha/lineage/main/docs/images/shared_dna_Parent_Child_0p75cM_1100snps_GRCh37_HapMap2.png)
 
@@ -120,8 +120,9 @@ Analyze siblings using a population-specific genetic map:
 >>> results = l.find_shared_dna([sibling1, sibling2], shared_genes=True, genetic_map="CEU")  # doctest: +SKIP
 ```
 
-Siblings share DNA on one chromosome (IBD1) and both chromosomes (IBD2), reflecting
-segments where they inherited the same DNA from one or both parents:
+Full siblings inherit the same DNA from one parent in some regions (IBD1) and from
+both parents in others (IBD2). The plot shows matches on one copy in blue and on
+both copies in purple.
 
 ![Sibling shared DNA](https://raw.githubusercontent.com/apriha/lineage/main/docs/images/shared_dna_Sibling1_Sibling2_0p75cM_1100snps_GRCh37_CEU.png)
 
