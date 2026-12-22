@@ -29,19 +29,17 @@ def find_shared_dna(
     people: Mapping[str, Mapping[str, _Calls]],
     genetic_map: GeneticMap,
     *,
-    cm_threshold: float,
-    snp_threshold: int,
+    min_subsegment_cm: float,
+    min_segment_snps: int,
     max_gap_cm: float,
     max_gap_bp: int,
+    min_segment_cm: float | None = None,
     filters: Sequence[SegmentFilter] = (),
 ) -> SharedDNA:
-    """Find candidate runs of pairwise allele agreement on shared locus axes.
+    """Find shared DNA segments on aligned loci.
 
-    Inclusive cM comparisons allow 1e-9 cM for floating-point roundoff. A zero
-    gap limit remains exact, and a positive minimum requires a positive span.
-    In each table, qualifying runs can join across one called contradiction
-    within both gap limits. The joined run's SNP count includes its supporting
-    loci only.
+    See ``Lineage.find_shared_dna`` for the matching limits and joining
+    rules.
 
     Parameters
     ----------
@@ -49,10 +47,11 @@ def find_shared_dna(
         Aligned calls in participant order for at least two people.
     genetic_map : GeneticMap
         Map used to interpolate the genetic position of each locus.
-    cm_threshold, snp_threshold : float, int
-        Inclusive minimum candidate length and supporting locus count.
-    max_gap_cm, max_gap_bp : float, int
-        Inclusive distance limits between consecutive supporting loci.
+    min_subsegment_cm : float
+    min_segment_snps : int
+    max_gap_cm : float
+    max_gap_bp : int
+    min_segment_cm : float or None, optional
     filters : sequence of SegmentFilter, optional
         Keep masks over the common chromosome axes. Each callback receives a
         fresh frame indexed by merged rsID or a ``<chrom>:<pos>`` placeholder for
@@ -67,9 +66,11 @@ def find_shared_dna(
     """
     if len(people) < 2:
         raise ValueError("Shared DNA requires at least two individuals")
-    cm_threshold = _distance(cm_threshold, "cm_threshold")
+    min_subsegment_cm = _distance(min_subsegment_cm, "min_subsegment_cm")
+    if min_segment_cm is not None:
+        min_segment_cm = _distance(min_segment_cm, "min_segment_cm")
     max_gap_cm = _distance(max_gap_cm, "max_gap_cm")
-    snp_threshold = _integer(snp_threshold, "snp_threshold", 0)
+    min_segment_snps = _integer(min_segment_snps, "min_segment_snps", 0)
     max_gap_bp = _integer(max_gap_bp, "max_gap_bp", 0)
 
     regions: list[tuple[str, int, int]] = []
@@ -168,7 +169,15 @@ def find_shared_dna(
                 two_match &= (first == second).all(axis=0)
 
         one_frame, one_at = _segments(
-            chrom, pos, cm, linked, can_bridge, one_match, cm_threshold, snp_threshold
+            chrom,
+            pos,
+            cm,
+            linked,
+            can_bridge,
+            one_match,
+            min_subsegment_cm,
+            min_segment_snps,
+            min_segment_cm,
         )
         one.append(one_frame)
         two_at = np.empty(0, dtype=np.intp)
@@ -180,8 +189,9 @@ def find_shared_dna(
                 linked,
                 can_bridge,
                 two_match,
-                cm_threshold,
-                snp_threshold,
+                min_subsegment_cm,
+                min_segment_snps,
+                min_segment_cm,
             )
             two.append(two_frame)
         if one_at.size or two_at.size:
@@ -223,10 +233,11 @@ def find_shared_dna(
         two_chrom_rsids=pd.Index(two_rsids, name="rsid"),
         callable_cm=callable_cm,
         parameters={
-            "cm_threshold": cm_threshold,
-            "snp_threshold": snp_threshold,
+            "min_subsegment_cm": min_subsegment_cm,
+            "min_segment_snps": min_segment_snps,
             "max_gap_cm": max_gap_cm,
             "max_gap_bp": max_gap_bp,
+            "min_segment_cm": min_segment_cm,
             "filters": tuple(
                 str(getattr(keep, "__name__", type(keep).__name__))
                 for keep in callbacks
@@ -242,14 +253,18 @@ def find_shared_dna(
 
 def _distance(value: object, name: str) -> float:
     if (
-        type(value) in _grch37._BOOLS
-        or isinstance(value, np.timedelta64)
-        or not isinstance(value, Real)
-        or not math.isfinite(value)
-        or value < 0
+        type(value) not in _grch37._BOOLS
+        and not isinstance(value, np.timedelta64)
+        and isinstance(value, Real)
     ):
-        raise ValueError(f"{name} must be a finite nonnegative number")
-    return float(value)
+        try:
+            distance = float(value)
+        except OverflowError:
+            pass
+        else:
+            if math.isfinite(distance) and (distance > 0 or value == 0):
+                return distance
+    raise ValueError(f"{name} must be a finite nonnegative number")
 
 
 def _complete_calls(dosage: npt.NDArray[np.int8], copies: int) -> npt.NDArray[np.bool_]:
@@ -336,6 +351,16 @@ def _filter_masks(
     return dict(zip(axes, np.split(keep_rows, offsets), strict=True))
 
 
+def _meets_minimum_cm(
+    lengths: npt.NDArray[np.float64], minimum: float
+) -> npt.NDArray[np.bool_]:
+    """Return True for spans meeting the minimum within roundoff."""
+    qualifies = lengths >= minimum - _CM_TOLERANCE
+    if minimum > 0:
+        qualifies &= lengths > 0
+    return qualifies
+
+
 def _segments(
     chrom: str,
     pos: npt.NDArray[np.uint32],
@@ -343,21 +368,18 @@ def _segments(
     linked: npt.NDArray[np.bool_],
     can_bridge: npt.NDArray[np.bool_],
     matches: npt.NDArray[np.bool_],
-    cm_threshold: float,
-    snp_threshold: int,
+    min_subsegment_cm: float,
+    min_segment_snps: int,
+    min_segment_cm: float | None,
 ) -> tuple[pd.DataFrame, npt.NDArray[np.intp]]:
-    # Adjacent evaluated loci join a raw run only if both support it.
     joined = linked & matches[:-1] & matches[1:]
     starts = np.flatnonzero(matches & ~np.r_[False, joined])
     ends = np.flatnonzero(matches & ~np.r_[joined, False])
-    lengths = cm[ends] - cm[starts]
-    qualifies = lengths >= cm_threshold - _CM_TOLERANCE
-    if cm_threshold > 0:
-        qualifies &= lengths > 0
+    qualifies = _meets_minimum_cm(cm[ends] - cm[starts], min_subsegment_cm)
     starts, ends = starts[qualifies], ends[qualifies]
     counts = ends - starts + 1
 
-    # A qualifying neighbor must start two loci after the preceding run's end.
+    # Exactly one evaluated locus must separate the subsegments.
     # The two links also ensure no excluded interval lies inside the stitch.
     neighbors = np.flatnonzero(starts[1:] - ends[:-1] == 2)
     neighbors = neighbors[can_bridge[ends[neighbors]] & ~matches[ends[neighbors] + 1]]
@@ -367,16 +389,20 @@ def _segments(
     group_ends = np.flatnonzero(~np.r_[stitch, False][: len(starts)])
     discrepant = ends[neighbors] + 1
     support = np.add.reduceat(counts, group_starts)
-    passed = support >= snp_threshold
+    start, end = starts[group_starts], ends[group_ends]
+    lengths = cm[end] - cm[start]
+    passed = support >= min_segment_snps
+    if min_segment_cm is not None:
+        passed &= _meets_minimum_cm(lengths, min_segment_cm)
     discrepant = discrepant[passed[np.searchsorted(group_ends, neighbors)]]
-    start, end = starts[group_starts[passed]], ends[group_ends[passed]]
+    support = support[passed]
     return pd.DataFrame(
         {
-            "chrom": pd.Series(chrom, index=pd.RangeIndex(len(start)), dtype=str),
-            "start": pos[start],
-            "end": pos[end],
-            "cMs": cm[end] - cm[start],
-            "snps": support[passed],
+            "chrom": pd.Series(chrom, index=pd.RangeIndex(len(support)), dtype=str),
+            "start": pos[start[passed]],
+            "end": pos[end[passed]],
+            "cMs": lengths[passed],
+            "snps": support,
         }
     ), discrepant
 

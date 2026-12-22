@@ -44,14 +44,18 @@ Shared DNA between two or more individuals can be identified with
 {meth}`~lineage.Lineage.find_shared_dna`. One PNG file and up to two CSV files are output when
 `save_output=True`.
 
+When comparing settings, use `save_output=False` or a separate output
+directory for each run. Filenames omit `min_segment_cm`, `max_gap_cm` and
+`max_gap_bp`. Reusing a directory can overwrite a plot or leave an earlier
+CSV in place if the new run finds no segments.
+
 In the filenames below,
 
 - `name1` is the name of the first {class}`~lineage.individual.Individual`
 - `name2` is the name of the second {class}`~lineage.individual.Individual`
-- `cM_threshold` corresponds to the same named parameter of
-  {meth}`~lineage.Lineage.find_shared_dna`; "." is replaced by "p" with precision of 2, e.g., "0p75"
-- `snp_threshold` corresponds to the same named parameter of
-  {meth}`~lineage.Lineage.find_shared_dna`
+- `min_subsegment_cm` is the minimum length before joining. Filenames
+  use two decimal places and replace the decimal point with `p`, as in `0p75`.
+- `min_segment_snps` is the minimum matching SNP count after joining.
 - `genetic_map` corresponds to the same named parameter of
   {meth}`~lineage.Lineage.find_shared_dna`.
 
@@ -66,9 +70,9 @@ pseudoautosomal regions. X requires known sex for everyone and a map that
 includes X. A one-copy X can support only a one-copy match.
 :::
 
-### shared_dna_\<name1\>_\<name2\>_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.png
+### shared_dna_\<name1\>_\<name2\>_\<min_subsegment_cm\>cM_\<min_segment_snps\>snps_GRCh37_\<genetic_map\>.png
 The plot shows shared DNA segments and centromeres. In these examples,
-“No shared DNA” means that no match passed both thresholds. A gap
+“No shared DNA” means no match passed the [selected limits](concepts.md#understanding-thresholds). A gap
 can reflect missing calls, sparse markers, exclusions or mismatches.
 
 ![Shared DNA plot example 1](https://raw.githubusercontent.com/apriha/lineage/main/docs/images/shared_dna_Parent_Child_0p75cM_1100snps_GRCh37_HapMap2.png)
@@ -83,7 +87,7 @@ the SNPs that support its match. A segment can span missing calls or an
 isolated discrepancy without counting them.
 
 (shared-dna-one-chrom)=
-### shared_dna_one_chrom_\<name1\>\_\<name2\>\_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.csv
+### shared_dna_one_chrom_\<name1\>\_\<name2\>\_\<min_subsegment_cm\>cM_\<min_segment_snps\>snps_GRCh37_\<genetic_map\>.csv
 If DNA is shared on one chromosome, a CSV file details the shared segments of DNA.
 
 | Column | Description |
@@ -96,7 +100,7 @@ If DNA is shared on one chromosome, a CSV file details the shared segments of DN
 | snps | Number of called SNPs supporting the segment |
 
 (shared-dna-two-chroms)=
-### shared_dna_two_chroms_\<name1\>\_\<name2\>\_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.csv
+### shared_dna_two_chroms_\<name1\>\_\<name2\>\_\<min_subsegment_cm\>cM_\<min_segment_snps\>snps_GRCh37_\<genetic_map\>.csv
 If DNA is shared on two chromosomes, a CSV file details the shared segments of DNA.
 
 | Column | Description |
@@ -121,10 +125,10 @@ In the filenames below, `name1` is the name of the first
 convention.)
 
 (shared-genes-one-chrom)=
-### shared_genes_one_chrom_\<name1\>\_\<name2\>\_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.csv
+### shared_genes_one_chrom_\<name1\>\_\<name2\>\_\<min_subsegment_cm\>cM_\<min_segment_snps\>snps_GRCh37_\<genetic_map\>.csv
 This file lists transcripts within the segments compatible with sharing
 at least one copy in
-[shared_dna_one_chrom_\<name1\>\_\<name2\>\_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.csv](shared-dna-one-chrom).
+[shared_dna_one_chrom_\<name1\>\_\<name2\>\_\<min_subsegment_cm\>cM_\<min_segment_snps\>snps_GRCh37_\<genetic_map\>.csv](shared-dna-one-chrom).
 
 | Column* | Description* |
 |---------|--------------|
@@ -141,9 +145,9 @@ at least one copy in
 \* [UCSC Genome Browser](http://genome.ucsc.edu) /
 [UCSC Table Browser](http://genome.ucsc.edu/cgi-bin/hgTables)
 
-### shared_genes_two_chroms_\<name1\>\_\<name2\>\_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.csv
+### shared_genes_two_chroms_\<name1\>\_\<name2\>\_\<min_subsegment_cm\>cM_\<min_segment_snps\>snps_GRCh37_\<genetic_map\>.csv
 This file lists transcripts within the segments compatible with sharing
 both copies in
-[shared_dna_two_chroms_\<name1\>\_\<name2\>\_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.csv](shared-dna-two-chroms).
+[shared_dna_two_chroms_\<name1\>\_\<name2\>\_\<min_subsegment_cm\>cM_\<min_segment_snps\>snps_GRCh37_\<genetic_map\>.csv](shared-dna-two-chroms).
 
-The file has the same columns as [shared_genes_one_chrom_\<name1\>\_\<name2\>\_\<cM_threshold\>cM_\<snp_threshold\>snps_GRCh37_\<genetic_map\>.csv](shared-genes-one-chrom).
+The file has the same columns as [shared_genes_one_chrom_\<name1\>\_\<name2\>\_\<min_subsegment_cm\>cM_\<min_segment_snps\>snps_GRCh37_\<genetic_map\>.csv](shared-genes-one-chrom).

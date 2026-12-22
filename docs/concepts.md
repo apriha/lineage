@@ -135,33 +135,136 @@ you inherit the same DNA from a common ancestor. `lineage` looks for long runs o
 matching SNPs as evidence of shared ancestry.
 
 ## Understanding Thresholds
-`lineage` uses two thresholds to filter out noise and reduce false positives when detecting
-shared DNA segments.
 
-- **`cM_threshold`** — Each run of matching SNPs must span at least **0.75 cM** by default.
-- **`snp_threshold`** — The final segment must contain at least **1100 matching SNPs** by default.
+A **subsegment** is an uninterrupted stretch of matching SNPs. A reported
+**segment** can be one subsegment or several joined across isolated
+disagreements. The same rules apply separately to matches on at least
+one copy and on both copies.
 
-A SNP counts only when everyone has a complete call and the calls match.
-`lineage` skips missing calls and continues looking for matches.
+| Option in `Lineage.find_shared_dna` | Default | What it measures |
+|---|---:|---|
+| `min_subsegment_cm` | 0.75 cM | Minimum length of each subsegment before joining. |
+| `max_gap_cm` | 1 cM | Maximum genetic distance between successive matching SNPs on the genetic map. |
+| `max_gap_bp` | 1,000,000 bp | Maximum physical distance between those SNPs along the chromosome. |
+| `min_segment_snps` | 1,100 | Minimum number of matching SNPs in the final segment. |
+| `min_segment_cm` | `None` | Optional minimum length of the final segment. |
 
-A single disagreement can come from a genotyping error. If the runs on both sides meet
-the length threshold and the gap is small enough, `lineage` joins them before applying
-the SNP threshold. For example, two 1 cM runs of 1000 matching SNPs each can form one
-segment with **2000 matching SNPs**. `lineage` reports the discrepant SNP separately.
+### When do two subsegments join?
 
-Consecutive matching SNPs must be within **1 cM** and **1,000,000 base pairs** of each
-other, even across a discrepancy. Two consecutive disagreements or an excluded region
-keep runs separate. `lineage` measures the segment from the first matching SNP to the last.
+A SNP counts only when everyone has a complete call and the calls
+match. Missing calls are skipped. The gap limits apply between successive
+matching SNPs, both within a subsegment and across a disagreement.
 
-You can adjust the minimum length and SNP count.
+Each subsegment must meet `min_subsegment_cm` on its own. Across a single
+disagreement, `lineage` joins two qualifying subsegments if the gap
+fits within **both** limits and no excluded region intervenes. Two
+consecutive disagreements always keep them separate.
+
+All three examples use **default settings**. Measure the gap from dot
+to dot across the disagreement (`×`). In A and B, each subsegment spans
+2 cM and contains 1,100 matching SNPs. Only the gap in base pairs changes.
+
+#### A. Two separate segments at 1,200,000 bp
+
+```text
+  Subsegment 1                      Subsegment 2
+      2 cM                              2 cM
+   1,100 SNPs                        1,100 SNPs
+━━━━━━━━━━━━━━━━●────────×────────●━━━━━━━━━━━━━━━━
+                └─────────────────┘
+               Gap     0.8 cM  ✓
+                 1,200,000 bp  ✗
+
+└───────────────┘                 └───────────────┘
+   Segment 1                          Segment 2
+      2 cM                              2 cM
+   1,100 SNPs                        1,100 SNPs
+             No reported discrepancies
+```
+
+The gap fits within 1 cM but exceeds 1,000,000 bp. Each subsegment
+meets the SNP minimum on its own, so you get **two 2 cM segments**.
+The disagreement falls outside both.
+
+#### B. One joined segment at 800,000 bp
+
+```text
+  Subsegment 1                      Subsegment 2
+      2 cM                              2 cM
+   1,100 SNPs                        1,100 SNPs
+━━━━━━━━━━━━━━━━●────────×────────●━━━━━━━━━━━━━━━━
+                └─────────────────┘
+               Gap     0.8 cM  ✓
+                   800,000 bp  ✓
+
+└─────────────────────────────────────────────────┘
+                  Joined segment
+                      4.8 cM
+                    2,200 SNPs
+              1 reported discrepancy
+```
+
+The gap fits within both limits. Its 0.8 cM contributes to the
+**4.8 cM** span (2 + 0.8 + 2). The disagreement adds no matching SNPs.
+
+#### C. How 600 + 600 matches pass the 1,100-SNP minimum
+
+Keep the distances from B, but reduce the number of matching SNPs
+to 600 on each side. Follow the five limits in order.
+
+```text
+  1. Check each subsegment (min_subsegment_cm)
+
+  Subsegment 1                      Subsegment 2
+ 2 cM ≥ 0.75 cM ✓                  2 cM ≥ 0.75 cM ✓
+    600 SNPs                          600 SNPs
+━━━━━━━━━━━━━━━━●────────×────────●━━━━━━━━━━━━━━━━
+                └─────────────────┘
+
+  2. Check both gap limits
+
+     max_gap_cm         0.8 cM ≤ 1 cM          ✓
+     max_gap_bp     800,000 bp ≤ 1,000,000 bp  ✓
+
+└─────────────────────────────────────────────────┘
+  3. Check the joined segment
+
+     min_segment_snps   600 + 600 = 1,200 ≥ 1,100 ✓
+     min_segment_cm     2 + 0.8 + 2 = 4.8 cM
+                        None → no extra cutoff
+
+   One segment · 4.8 cM · 1,200 SNPs · 1 discrepancy
+```
+
+**The SNP minimum applies once per final segment.** The joined
+segment passes with 1,200 matches. If the gap were 1,200,000 bp as in A,
+the subsegments would stay separate. Each would have only 600 matching
+SNPs, so neither would be reported.
+
+### Adjusting the limits
+
+A gap exactly at either limit passes that check. Setting
+`max_gap_bp=1_200_000` gives example A the same result as example B,
+including the one reported discrepancy.
+
+With `min_segment_cm=None`, there is no extra length cutoff after
+joining. To report only segments of at least 5 cM without changing
+how subsegments join, set the final length minimum.
 
 ```python
->>> # More permissive — reveals smaller segments but may include false positives
->>> results = l.find_shared_dna([sibling1, sibling2], cM_threshold=0.5, snp_threshold=500)  # doctest: +SKIP
-
->>> # More conservative — requires longer runs and more matching SNPs
->>> results = l.find_shared_dna([sibling1, sibling2], cM_threshold=1.0, snp_threshold=1500)  # doctest: +SKIP
+>>> results = l.find_shared_dna(  # doctest: +SKIP
+...     [sibling1, sibling2], min_segment_cm=5, save_output=False
+... )
 ```
+
+In B and C, this removes the 4.8 cM segment and its discrepancy.
+To see why the two length limits differ, try 4 cM. Setting
+`min_segment_cm=4` keeps the 4.8 cM segment. Setting
+`min_subsegment_cm=4` discards each 2 cM subsegment before joining.
+
+Lowering the minimum length or SNP count can reveal shorter matches
+and more chance agreements. Increasing a gap limit can connect matches
+across a stretch with few observations.
 
 ## Shared Genes
 Beyond identifying shared DNA segments, `lineage` can identify **shared genes** — genes
@@ -232,8 +335,8 @@ The `find_shared_dna` method returns a dictionary with six keys.
 | `two_chrom_shared_dna` | Segments with both alleles matching |
 | `one_chrom_shared_genes` | Transcripts in the first table's segments, if requested |
 | `two_chrom_shared_genes` | Transcripts in the second table's segments, if requested |
-| `one_chrom_discrepant_snps` | SNP IDs where `lineage` joins runs in the first table |
-| `two_chrom_discrepant_snps` | SNP IDs where `lineage` joins runs in the second table |
+| `one_chrom_discrepant_snps` | SNP IDs where `lineage` joins subsegments in the first table |
+| `two_chrom_discrepant_snps` | SNP IDs where `lineage` joins subsegments in the second table |
 
 The two DNA tables overlap. On chromosome 2 in the sibling example, the last segment
 in the first table spans about 70 cM. Its last 64 cM also appear in the second table.

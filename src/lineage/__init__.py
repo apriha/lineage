@@ -272,12 +272,15 @@ class Lineage:
     def find_shared_dna(
         self,
         individuals=(),
-        cM_threshold=0.75,
-        snp_threshold=1100,
+        min_subsegment_cm: float = 0.75,
+        min_segment_snps: int = 1100,
         shared_genes=False,
         save_output=True,
         genetic_map="HapMap2",
         *,
+        min_segment_cm: float | None = None,
+        max_gap_cm: float = 1.0,
+        max_gap_bp: int = 1_000_000,
         exclude_regions=(),
         exclude_strand_ambiguous=False,
     ):
@@ -296,15 +299,18 @@ class Lineage:
 
         A SNP supports a segment only when everyone has a complete call
         and each pair matches at that position.
-        Runs on either side of a single disagreement join when each meets the
-        cM minimum and the flanking matches are within 1 cM and 1,000,000 bp.
-        These gap limits apply to all successive supporting SNPs. Excluded
-        intervals always split runs. Only supporting SNPs count toward the
-        minimum after joining. Both thresholds are inclusive, with an absolute
-        1e-9 cM tolerance for genetic distances. A positive cM
-        threshold requires a positive span. Length is measured between the first and
-        last supporting SNP by interpolation of the genetic map. X comparisons require
-        known sex for every participant and exclude both pseudoautosomal regions.
+        A subsegment is an uninterrupted stretch of matching SNPs.
+        Two subsegments can join across one disagreement if each meets
+        ``min_subsegment_cm`` and the flanking matches are within both gap
+        limits. Excluded intervals always split segments.
+
+        After joining, each table retains only segments that meet
+        ``min_segment_snps`` and, if specified, ``min_segment_cm``. Only supporting
+        SNPs count. Length spans the first to last supporting SNP on the
+        interpolated genetic map, including any gaps.
+
+        X comparisons require known sex for every participant and exclude
+        both pseudoautosomal regions.
         A two-copy match on X requires two X copies in every participant.
         The comparison requires forward-strand GRCh37 calls.
 
@@ -312,10 +318,10 @@ class Lineage:
         ----------
         individuals : iterable of Individuals
             two or more individuals with distinct names
-        cM_threshold : float
-            minimum centiMorgans for each run before joining
-        snp_threshold : int
-            minimum number of supporting SNPs per segment
+        min_subsegment_cm : float
+            minimum centiMorgans per subsegment before joining
+        min_segment_snps : int
+            minimum matching SNPs per reported segment
         shared_genes : bool
             determine shared genes
         save_output : bool
@@ -330,6 +336,12 @@ class Lineage:
             `1000 Genomes Project <https://www.internationalgenome.org>`_ phased OMNI data.
             Note that shared DNA is not computed on the X chromosome with the 1000 Genomes
             Project genetic maps since the X chromosome is not included in these genetic maps.
+        min_segment_cm : float or None, optional
+            minimum centiMorgans per reported segment after joining
+        max_gap_cm : float, optional
+            maximum centiMorgans between successive supporting SNPs
+        max_gap_bp : int, optional
+            maximum base pairs between successive supporting SNPs
         exclude_regions : iterable of str or tuple
             intervals that split segments, including intervals without assayed
             SNPs. Each region is a cytoband (e.g.,
@@ -343,7 +355,7 @@ class Lineage:
         exclude_strand_ambiguous : bool
             exclude SNPs where the alleles observed are exactly A and T, or exactly C and G,
             since a strand flip can't be detected there; these SNPs don't count toward
-            ``snp_threshold``
+            ``min_segment_snps``
 
         Returns
         -------
@@ -365,9 +377,12 @@ class Lineage:
 
         Raises
         ------
+        TypeError
+            If ``min_segment_snps`` or ``max_gap_bp`` is not an integer.
         ValueError
             If names are duplicated or a participant has an unknown build or a build
-            other than 37.
+            other than 37. Also raised for negative limits or cM values that
+            are not finite numbers.
 
         References
         ----------
@@ -442,10 +457,11 @@ class Lineage:
         result = _find_shared_dna(
             _align(people, sexes=sexes),
             resolved_map,
-            cm_threshold=cM_threshold,
-            snp_threshold=snp_threshold,
-            max_gap_cm=1.0,
-            max_gap_bp=1_000_000,
+            min_subsegment_cm=min_subsegment_cm,
+            min_segment_snps=min_segment_snps,
+            max_gap_cm=max_gap_cm,
+            max_gap_bp=max_gap_bp,
+            min_segment_cm=min_segment_cm,
             filters=filters,
         )
         one_chrom_shared_dna = result.one_chrom
@@ -469,8 +485,8 @@ class Lineage:
         if save_output:
             self._find_shared_dna_output_helper(
                 individuals,
-                cM_threshold,
-                snp_threshold,
+                min_subsegment_cm,
+                min_segment_snps,
                 one_chrom_shared_dna,
                 two_chrom_shared_dna,
                 one_chrom_shared_genes,
@@ -490,8 +506,8 @@ class Lineage:
     def _find_shared_dna_output_helper(
         self,
         individuals,
-        cM_threshold,
-        snp_threshold,
+        min_subsegment_cm,
+        min_segment_snps,
         one_chrom_shared_dna,
         two_chrom_shared_dna,
         one_chrom_shared_genes,
@@ -520,9 +536,9 @@ class Lineage:
         individuals_filename = individuals_filename[:-1]
         individuals_plot_title = individuals_plot_title[:-3]
 
-        cM = f"{cM_threshold:.2f}".replace(".", "p")
+        cM = f"{min_subsegment_cm:.2f}".replace(".", "p")
         filename_details = (
-            f"{individuals_filename}_{cM}cM_{snp_threshold}snps_GRCh37_{genetic_map}"
+            f"{individuals_filename}_{cM}cM_{min_segment_snps}snps_GRCh37_{genetic_map}"
         )
 
         if create_dir(self._output_dir):
