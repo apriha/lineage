@@ -16,8 +16,10 @@ import numpy as np
 import pandas as pd
 from snps.utils import Parallelizer, create_dir, save_df_as_csv
 
+from lineage.discordance import _find_discordant_snps, _is_discordant
 from lineage.exceptions import LineageError as _LineageError
 from lineage.generator import SyntheticRelatedGenerator as SyntheticRelatedGenerator
+from lineage.genes import _compute_shared_genes
 from lineage.individual import Individual
 from lineage.reconstruction.encoding import align as _align
 from lineage.reconstruction.encoding import encode as _encode
@@ -196,76 +198,24 @@ class Lineage:
            for child and both parents," David Pike's Utilities,
            http://www.math.mun.ca/~dapike/FF23utils/trio-discord.php
         """
-        self._remap_snps_to_GRCh37([individual1, individual2, individual3])
+        individuals = [individual1, individual2]
+        if individual3 is not None:
+            individuals.append(individual3)
+        self._remap_snps_to_GRCh37(individuals)
 
-        df = individual1.snps
-
-        # remove nulls for reference individual
-        df = df.loc[df["genotype"].notnull()]
-
-        # add SNPs shared with `individual2`
-        df = df.join(individual2.snps["genotype"].rename("genotype2"))
-
-        genotype1 = "genotype_" + individual1.get_var_name()
-        genotype2 = "genotype_" + individual2.get_var_name()
-
-        if individual3 is None:
-            df = df.rename(columns={"genotype": genotype1, "genotype2": genotype2})
-
-            if exclude_strand_ambiguous:
-                df = df.loc[~self._is_strand_ambiguous(df, [genotype1, genotype2])]
-
-            # find discordant SNPs between reference and comparison individuals
-            df = df.loc[self._is_discordant(df[genotype1], df[genotype2])]
-            if save_output:
-                save_df_as_csv(
-                    df,
-                    self._output_dir,
-                    f"discordant_snps_{individual1.get_var_name()}_{individual2.get_var_name()}_GRCh37.csv",
-                    comment=self._get_csv_header(),
-                    prepend_info=False,
-                )
-        else:
-            # add SNPs shared with `individual3`
-            df = df.join(individual3.snps["genotype"].rename("genotype3"))
-
-            genotype3 = "genotype_" + individual3.get_var_name()
-
-            df = df.rename(
-                columns={
-                    "genotype": genotype1,
-                    "genotype2": genotype2,
-                    "genotype3": genotype3,
-                }
+        people = [(ind.get_var_name(), ind.snps) for ind in individuals]
+        df = _find_discordant_snps(
+            people, exclude_strand_ambiguous=exclude_strand_ambiguous
+        )
+        if save_output:
+            names = "_".join(name for name, _ in people)
+            save_df_as_csv(
+                df,
+                self._output_dir,
+                f"discordant_snps_{names}_GRCh37.csv",
+                comment=self._get_csv_header(),
+                prepend_info=False,
             )
-
-            if exclude_strand_ambiguous:
-                df = df.loc[
-                    ~self._is_strand_ambiguous(df, [genotype1, genotype2, genotype3])
-                ]
-
-            # find discordant SNPs between child and two parents; i.e., discordant with either
-            # parent, or different from parents that are both homozygous for the same allele
-            alleles2 = self._get_alleles(df[genotype2])
-            df = df.loc[
-                self._is_discordant(df[genotype1], df[genotype2])
-                | self._is_discordant(df[genotype1], df[genotype3])
-                | (
-                    (df[genotype2].str.len() == 2).to_numpy()
-                    & (alleles2[:, 0] == alleles2[:, 1])
-                    & (df[genotype2] == df[genotype3]).to_numpy()
-                    & (df[genotype1] != df[genotype2]).to_numpy()
-                )
-            ]
-
-            if save_output:
-                save_df_as_csv(
-                    df,
-                    self._output_dir,
-                    f"discordant_snps_{individual1.get_var_name()}_{individual2.get_var_name()}_{individual3.get_var_name()}_GRCh37.csv",
-                    comment=self._get_csv_header(),
-                    prepend_info=False,
-                )
 
         return df
 
@@ -473,10 +423,10 @@ class Lineage:
             annotations = self._resources.get_known_genes().join(
                 self._resources.get_gene_xref()
             )
-            one_chrom_shared_genes = self._compute_shared_genes(
+            one_chrom_shared_genes = _compute_shared_genes(
                 one_chrom_shared_dna, annotations
             )
-            two_chrom_shared_genes = self._compute_shared_genes(
+            two_chrom_shared_genes = _compute_shared_genes(
                 two_chrom_shared_dna, annotations
             )
             # Release the full transcript table before plotting.
@@ -598,71 +548,10 @@ class Lineage:
             "two_chrom_discrepant_snps": two_chrom_discrepant_snps,
         }
 
-    def _compute_shared_genes(self, shared_dna, annotations):
-        shared_genes_dfs = []
-        shared_genes = pd.DataFrame()
-
-        for shared_segment in shared_dna.itertuples():
-            # determine genes transcribed from this shared DNA segment
-            temp = annotations.loc[
-                (annotations["chrom"] == shared_segment.chrom)
-                & (annotations["txStart"] >= shared_segment.start)
-                & (annotations["txEnd"] <= shared_segment.end)
-            ].copy()
-
-            # select subset of columns
-            temp = temp[
-                [
-                    "geneSymbol",
-                    "chrom",
-                    "strand",
-                    "txStart",
-                    "txEnd",
-                    "refseq",
-                    "proteinID",
-                    "description",
-                ]
-            ]
-
-            if len(temp) > 0:
-                shared_genes_dfs.append(temp)
-
-        if len(shared_genes_dfs) > 0:
-            shared_genes = pd.concat(shared_genes_dfs, sort=True)
-
-        return shared_genes
-
     _get_alleles = staticmethod(_get_alleles)
     _no_shared_allele = staticmethod(_no_shared_allele)
     _is_strand_ambiguous = staticmethod(_is_strand_ambiguous)
-
-    @classmethod
-    def _is_discordant(cls, genotypes1, genotypes2):
-        """Flag SNPs where genotypes are inconsistent with a parent-child relationship.
-
-        Genotypes are discordant if both have one allele and the alleles differ, or if both
-        have two alleles and they don't share an allele.
-
-        Parameters
-        ----------
-        genotypes1, genotypes2 : pandas.Series
-            genotypes of each individual
-
-        Returns
-        -------
-        numpy.ndarray
-            True for each discordant SNP
-        """
-        len1 = genotypes1.str.len().to_numpy()
-        len2 = genotypes2.str.len().to_numpy()
-
-        return ((len1 == 1) & (len2 == 1) & (genotypes1 != genotypes2).to_numpy()) | (
-            (len1 == 2)
-            & (len2 == 2)
-            & cls._no_shared_allele(
-                cls._get_alleles(genotypes1), cls._get_alleles(genotypes2)
-            )
-        )
+    _is_discordant = staticmethod(_is_discordant)
 
     def _resolve_regions(self, regions):
         """Resolve regions to ``(chrom, start, end)`` tuples of Build 37 coordinates.
