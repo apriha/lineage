@@ -1,6 +1,6 @@
 ![lineage](https://raw.githubusercontent.com/apriha/lineage/main/docs/images/lineage_banner.png)
 
-[![ci](https://github.com/apriha/lineage/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/apriha/lineage/actions/workflows/ci.yml)
+[![ci](https://github.com/apriha/lineage/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/apriha/lineage/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/apriha/lineage/branch/main/graph/badge.svg)](https://codecov.io/gh/apriha/lineage)
 [![docs](https://readthedocs.org/projects/lineage/badge/?version=stable)](https://lineage.readthedocs.io/)
 [![pypi](https://img.shields.io/pypi/v/lineage.svg)](https://pypi.python.org/pypi/lineage)

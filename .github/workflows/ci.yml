@@ -8,6 +8,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   schedule:
     - cron: '37 3 * * 0'
   push:
@@ -23,10 +24,20 @@ permissions:
 jobs:
   enable-workflow:
     runs-on: ubuntu-latest
-    if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || (github.event_name == 'schedule' && github.repository == 'apriha/lineage') }}
+    if: github.event_name != 'schedule' || github.repository == 'apriha/lineage'
+    outputs:
+      python-versions: '["3.11", "3.12", "3.13", "3.14"]'
+      live: ${{ steps.check.outputs.live }}
     steps:
-      - name: Enable workflow based on preconditions
-        run: echo "Workflow enabled."
+      - name: Check whether to run live tests
+        id: check
+        shell: bash
+        run: |
+          # Match the PR target or pushed branch exactly, including case.
+          if [[ "$GITHUB_REPOSITORY" == apriha/lineage && "$GITHUB_EVENT_NAME" != workflow_dispatch &&
+                ( "$GITHUB_EVENT_NAME" == schedule || "${GITHUB_BASE_REF:-$GITHUB_REF_NAME}" == main ) ]]; then
+            echo "live=true" >> "$GITHUB_OUTPUT"
+          fi
 
   lint-format:
     needs: [enable-workflow]
@@ -75,24 +86,18 @@ jobs:
         mypy
 
   test:
-    needs: [lint-format, build-docs]
+    needs: [enable-workflow, lint-format, build-docs]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python-version: ['3.11', '3.12', '3.13', '3.14']
+        python-version: ${{ fromJSON(needs.enable-workflow.outputs.python-versions) }}
         include:
-          - os: macos-latest
-            python-version: '3.14'
           - os: windows-latest
             python-version: '3.14'
 
-    env:
-      JOB_ID: ${{ strategy.job-index }}
-      NUM_JOBS: ${{ strategy.job-total }}
-
-    steps:
+    steps: &test-steps
     - uses: actions/checkout@v7
       with:
         fetch-depth: 0
@@ -101,19 +106,6 @@ jobs:
       uses: actions/setup-python@v6
       with:
         python-version: ${{ matrix.python-version }}
-    - name: Determine if downloads are enabled for this job
-      # for testing, limit downloads from the resource servers to only the selected job for
-      # PRs and the main branch; note that the main branch is tested weekly via `cron`,
-      # so this ensures all Python versions will be periodically integration tested with the
-      # resource servers
-      if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
-      shell: bash
-      run: |
-        SELECTED_JOB=$((10#$(date +%V) % $NUM_JOBS))
-        if [[ $SELECTED_JOB == $JOB_ID ]]; then
-          # set environment variable to download resources for selected job
-          echo "DOWNLOADS_ENABLED=true" >> $GITHUB_ENV
-        fi
     - name: Install dependencies
       run: |
         pip install pytest-cov sybil
@@ -134,10 +126,20 @@ jobs:
       run: |
         pytest --cov=lineage tests README.md
     - name: Upload coverage to Codecov (Ubuntu & macOS)
-      if: ${{ matrix.os != 'windows-latest' }}
+      if: matrix.os != 'windows-latest' && env.DOWNLOADS_ENABLED != 'true'
       uses: codecov/codecov-action@v7
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
+
+  test-macos:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [lint-format, build-docs]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-latest]
+        python-version: ['3.14']
+    steps: *test-steps
 
   # Runs the suite on the oldest versions of the dependencies that lineage declares,
   # on the oldest supported Python. uv's `lowest-direct` resolution lowers only
@@ -161,3 +163,41 @@ jobs:
     - name: Test with pytest
       run: |
         pytest tests README.md
+
+  # Each live run tests one OS/Python pair chosen by the ISO week number.
+  # On macOS weeks, PRs and pushes use Ubuntu with the same Python version.
+  live-matrix:
+    needs: [enable-workflow, lint-format, build-docs]
+    if: needs.enable-workflow.outputs.live == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      os: ${{ steps.pick.outputs.os }}
+      python-version: ${{ steps.pick.outputs.python-version }}
+    steps:
+    - name: Choose this week's OS and Python version
+      id: pick
+      shell: bash
+      env:
+        PYTHON_VERSIONS: ${{ join(fromJSON(needs.enable-workflow.outputs.python-versions), ' ') }}
+      run: |
+        runners=(ubuntu-latest macos-latest windows-latest)
+        read -ra versions <<< "$PYTHON_VERSIONS"
+        week=$((10#$(date -u +%V)))
+        # Change Python every week and the OS after each pass through the versions.
+        os=${runners[week / ${#versions[@]} % ${#runners[@]}]}
+        if [[ "$os" == macos-latest && "$GITHUB_EVENT_NAME" != schedule ]]; then
+          os=ubuntu-latest
+        fi
+        echo "os=$os" >> "$GITHUB_OUTPUT"
+        echo "python-version=${versions[week % ${#versions[@]}]}" >> "$GITHUB_OUTPUT"
+
+  live-integration:
+    needs: [live-matrix]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: ["${{ needs.live-matrix.outputs.os }}"]
+        python-version: ["${{ needs.live-matrix.outputs.python-version }}"]
+    env:
+      DOWNLOADS_ENABLED: "true"
+    steps: *test-steps
