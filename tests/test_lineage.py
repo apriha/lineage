@@ -481,7 +481,7 @@ class TestLineage(BaseLineageTestCase):
                 second = ln.create_individual("C2", raw)
                 assert set(first.snps["chrom"]) == set(positions)
                 result = ln.find_shared_dna(
-                    [first, second], cM_threshold=0.01, snp_threshold=2
+                    [first, second], min_subsegment_cm=0.01, min_segment_snps=2
                 )
                 for key in ("one_chrom_shared_dna", "two_chrom_shared_dna"):
                     pd.testing.assert_frame_equal(
@@ -767,6 +767,61 @@ class TestLineage(BaseLineageTestCase):
             self._assert_autosomal_segment(d["one_chrom_shared_dna"])
             self._assert_autosomal_segment(d["two_chrom_shared_dna"], snps=11_058)
             self._make_file_exist_assertions("C1_C2", output_dir=tmpdir)
+
+    def test_find_shared_dna_gap_limits_and_final_length(self) -> None:
+        # Each flank spans 2 cM. Only the physical gap changes between examples.
+        for gap_bp in (1_200_000, 800_000):
+            with self.subTest(gap_bp=gap_bp):
+                self._check_shared_dna_gap(gap_bp)
+
+    def _check_shared_dna_gap(self, gap_bp: int) -> None:
+        right_start = 2_000_001 + gap_bp
+        genetic_map = self._generate_test_genetic_map(
+            pos=(1, 2_000_001, right_start, right_start + 2_000_000),
+            rate=0,
+            map_cMs=(0.0, 2.0, 2.8, 4.8),
+        )
+        self.l._resources = FakeResources(
+            {"HapMap2": map_from_frames("HapMap2", genetic_map)}
+        )
+        left = np.linspace(1, 2_000_001, 1100, dtype=int)
+        pos = np.r_[left, 2_000_001 + gap_bp // 2, left + right_start - 1]
+        df = pd.DataFrame(
+            {"chrom": "1", "pos": pos, "C1": "AA", "C2": "AA"},
+            index=pd.Index([f"rs{i}" for i in range(len(pos))], name="rsid"),
+        )
+        df.loc["rs1100", "C2"] = "CC"
+        people = [
+            self.get_discordant_snps(self.l.create_individual(name), df)
+            for name in ("C1", "C2")
+        ]
+
+        default = self.l.find_shared_dna(people, save_output=False)
+        if gap_bp == 1_200_000:
+            split = default
+            joined = self.l.find_shared_dna(
+                people, max_gap_bp=1_200_000, save_output=False
+            )
+        else:
+            joined = default
+            split = self.l.find_shared_dna(people, max_gap_cm=0.7, save_output=False)
+        filtered = self.l.find_shared_dna(
+            people, max_gap_bp=gap_bp, min_segment_cm=5, save_output=False
+        )
+        for key in ("one_chrom", "two_chrom"):
+            segments = f"{key}_shared_dna"
+            errors = f"{key}_discrepant_snps"
+            assert list(split[segments].itertuples(index=False, name=None)) == [
+                ("1", 1, 2_000_001, 2.0, 1100),
+                ("1", right_start, right_start + 2_000_000, 2.0, 1100),
+            ]
+            assert split[errors].empty
+            assert list(joined[segments].itertuples(index=False, name=None)) == [
+                ("1", 1, right_start + 2_000_000, 4.8, 2200)
+            ]
+            assert joined[errors].tolist() == ["rs1100"]
+            assert filtered[segments].empty
+            assert filtered[errors].empty
 
     def test_find_shared_dna_no_shared_dna(self):
         self.run_find_shared_dna_test(self._test_find_shared_dna_no_shared_dna)
@@ -1245,7 +1300,9 @@ class TestLineage(BaseLineageTestCase):
         assert len(d["two_chrom_shared_dna"]) == 0
 
         # With a lower threshold, the reported cMs should match end - start (~0.1 cM)
-        d_low = ln.find_shared_dna([ind1, ind2], cM_threshold=0.05, save_output=False)
+        d_low = ln.find_shared_dna(
+            [ind1, ind2], min_subsegment_cm=0.05, save_output=False
+        )
         expected_cM = (pos2[-1] - pos2[0]) / 1e6
         for key in ("one_chrom_shared_dna", "two_chrom_shared_dna"):
             assert len(d_low[key]) == 1

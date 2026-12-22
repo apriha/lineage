@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+from fractions import Fraction
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -62,8 +65,8 @@ def test_shared_dna_breaks_at_contradiction_and_owns_result(
         ("C1", "C2"),
         (Sex.MALE, Sex.FEMALE),
         GeneticMap.uniform(chromosomes=["1"]),
-        cm_threshold=0.75,
-        snp_threshold=2,
+        min_subsegment_cm=0.75,
+        min_segment_snps=2,
     )
     expected = pd.DataFrame(
         {
@@ -100,7 +103,7 @@ def test_shared_dna_breaks_at_contradiction_and_owns_result(
     assert result.parameters["genetic_map"] == "uniform"
     assert result.parameters["genetic_map_sha256"] is None
     with pytest.raises(TypeError):
-        result.parameters["snp_threshold"] = 8
+        result.parameters["min_segment_snps"] = 8
 
 
 def test_keep_filter_drops_locus(
@@ -117,8 +120,8 @@ def test_keep_filter_drops_locus(
             ("C1", "C2"),
             (None, None),
             genetic_map,
-            cm_threshold=0.75,
-            snp_threshold=2,
+            min_subsegment_cm=0.75,
+            min_segment_snps=2,
             filters=filters,
         )
 
@@ -142,8 +145,8 @@ def test_shared_dna_requires_a_chromosome_map(
             ("C1", "C2"),
             (None, None),
             GeneticMap.uniform(chromosomes=["2"]),
-            cm_threshold=0.75,
-            snp_threshold=2,
+            min_subsegment_cm=0.75,
+            min_segment_snps=2,
         )
 
 
@@ -153,7 +156,7 @@ def test_shared_dna_snapshots_constructor_inputs() -> None:
         {"chrom": pd.Categorical(["1"]), "pos": [3_000_000], "rsid": ["rs3"]}
     )
     filter_names = ["keep"]
-    parameters = {"snp_threshold": 2, "filters": filter_names}
+    parameters = {"min_segment_snps": 2, "filters": filter_names}
     result = SharedDNA(
         individuals=("C1", "C2"),
         one_chrom=segments,
@@ -167,7 +170,7 @@ def test_shared_dna_snapshots_constructor_inputs() -> None:
     source_index = segments.index.to_numpy()
     source_index.setflags(write=True)
     source_index[0] = 99
-    parameters["snp_threshold"] = 3
+    parameters["min_segment_snps"] = 3
     filter_names.append("extra")
     exposed_index = result.discrepant_snps.index.to_numpy()
     exposed_index.setflags(write=True)
@@ -178,7 +181,7 @@ def test_shared_dna_snapshots_constructor_inputs() -> None:
         categories.setflags(write=True)
         categories[0] = "2"
     assert result.one_chrom.index.to_numpy().tolist() == [1]
-    assert result.parameters["snp_threshold"] == 2
+    assert result.parameters["min_segment_snps"] == 2
     assert result.parameters["filters"] == ("keep",)
     assert result.discrepant_snps["chrom"].tolist() == ["1"]
 
@@ -197,8 +200,8 @@ def test_custom_filter_can_retain_its_frame(
         ("C1", "C2"),
         (None, None),
         GeneticMap.uniform(chromosomes=["1"]),
-        cm_threshold=0.75,
-        snp_threshold=2,
+        min_subsegment_cm=0.75,
+        min_segment_snps=2,
         filters=[keep],
     )
     (filtered,) = retained
@@ -234,8 +237,8 @@ def test_repeated_rsid_preserves_positions(
         ("C1", "C2"),
         (None, None),
         GeneticMap.uniform(chromosomes=["1", "2"]),
-        cm_threshold=0.25,
-        snp_threshold=2,
+        min_subsegment_cm=0.25,
+        min_segment_snps=2,
     )
     for segments, rsids in zip(
         (result.one_chrom, result.two_chrom), result._legacy_rsids(), strict=True
@@ -266,8 +269,8 @@ def test_direct_matcher_rejects_mismatched_axes(frames, key, rename, message):
         _find_shared_dna(
             {"C1": first, "C2": {key: second["1"]}},
             GeneticMap.uniform(chromosomes=["1", "2"]),
-            cm_threshold=0.75,
-            snp_threshold=2,
+            min_subsegment_cm=0.75,
+            min_segment_snps=2,
             max_gap_cm=1.0,
             max_gap_bp=1_000_000,
         )
@@ -291,8 +294,8 @@ def test_region_filters_combine_and_break_matching_runs(
             ("C1", "C2"),
             (None, None),
             GeneticMap.uniform(chromosomes=["1", "2"]),
-            cm_threshold=0.75,
-            snp_threshold=2,
+            min_subsegment_cm=0.75,
+            min_segment_snps=2,
             filters=selected,
         )
         for segments in (result.one_chrom, result.two_chrom):
@@ -324,8 +327,8 @@ def test_region_exclusion_retains_a_break_rejected_by_a_custom_mask(
         ("C1", "C2"),
         (None, None),
         GeneticMap.uniform(chromosomes=["1"]),
-        cm_threshold=0.25,
-        snp_threshold=2,
+        min_subsegment_cm=0.25,
+        min_segment_snps=2,
         filters=filters[::-1] if reverse else filters,
     )
     assert result.one_chrom["snps"].tolist() == [2, 2]
@@ -377,8 +380,8 @@ def test_filters_share_common_rows_and_intersect(
         ("C1", "C2"),
         (None, None),
         genetic_map,
-        cm_threshold=0.0,
-        snp_threshold=1,
+        min_subsegment_cm=0.0,
+        min_segment_snps=1,
         filters=filters[::-1] if reverse else filters,
     )
     for segments in (result.one_chrom, result.two_chrom):
@@ -389,10 +392,11 @@ def test_filters_share_common_rows_and_intersect(
     assert result.total_cm == 0.0
     assert result.discrepant_snps.empty
     assert result.parameters == {
-        "cm_threshold": 0.0,
-        "snp_threshold": 1,
+        "min_subsegment_cm": 0.0,
+        "min_segment_snps": 1,
         "max_gap_cm": 1.0,
         "max_gap_bp": 1_000_000,
+        "min_segment_cm": None,
         "skipped_regions": (),
         "filters": ("drop_second", "through_fourth")
         if reverse
@@ -431,8 +435,8 @@ def test_filter_mask_with_repeated_rsids(
         ("C1", "C2"),
         (None, None),
         GeneticMap.uniform(chromosomes=["1", "2"]),
-        cm_threshold=0,
-        snp_threshold=1,
+        min_subsegment_cm=0,
+        min_segment_snps=1,
         filters=[keep],
     )
     assert (
@@ -457,8 +461,8 @@ def test_reordered_filter_mask_rejects_conflicting_calls(
             ("C1", "C2"),
             (None, None),
             GeneticMap.uniform(chromosomes=["1", "2"]),
-            cm_threshold=0.75,
-            snp_threshold=3,
+            min_subsegment_cm=0.75,
+            min_segment_snps=3,
             filters=[keep],
         )
 
@@ -471,8 +475,8 @@ def test_partial_map_skips_unmapped_chromosome(
         ("C1", "C2"),
         (None, None),
         GeneticMap.uniform(chromosomes=["1"]),
-        cm_threshold=0.75,
-        snp_threshold=2,
+        min_subsegment_cm=0.75,
+        min_segment_snps=2,
     )
     assert result.parameters["skipped_regions"] == ("2",)
     assert result.callable_cm == pytest.approx(4)
@@ -489,8 +493,8 @@ def test_constant_map_fails_positive_length(
         GeneticMap.from_frames(
             "constant", {"1": pd.DataFrame({"pos": [1], "rate": [0], "map": [100.0]})}
         ),
-        cm_threshold=1e-15,
-        snp_threshold=1,
+        min_subsegment_cm=1e-15,
+        min_segment_snps=1,
     )
     assert result.one_chrom.empty
     assert result.two_chrom.empty
@@ -509,8 +513,8 @@ def test_nullable_keep_mask_drops_na(
         ("C1", "C2"),
         (None, None),
         GeneticMap.uniform(chromosomes=["1"]),
-        cm_threshold=0.75,
-        snp_threshold=2,
+        min_subsegment_cm=0.75,
+        min_segment_snps=2,
         filters=[keep],
     )
     assert result.callable_cm == pytest.approx(2.0)
@@ -535,8 +539,8 @@ def test_small_inclusive_map_limits(start, step, expected, callable_cm):
         ("C1", "C2"),
         (None, None),
         GeneticMap.uniform(chromosomes=["1"]),
-        cm_threshold=0.001,
-        snp_threshold=2,
+        min_subsegment_cm=0.001,
+        min_segment_snps=2,
         max_gap_cm=0.001,
     )
     assert result.one_chrom["snps"].tolist() == expected
@@ -559,8 +563,8 @@ def test_x_counts_toward_total_but_not_callable_cm(sex, expected):
         ("C1", "C2"),
         (Sex.FEMALE, sex),
         genetic_map,
-        cm_threshold=1.0,
-        snp_threshold=2,
+        min_subsegment_cm=1.0,
+        min_segment_snps=2,
     )
     assert result.total_cm == expected
     assert result.callable_cm == 0.0
@@ -594,8 +598,8 @@ def test_inclusive_length_is_stable_under_redundant_knots_and_translation(
         ("C1", "C2"),
         (None, None),
         genetic_map,
-        cm_threshold=0.75,
-        snp_threshold=1100,
+        min_subsegment_cm=0.75,
+        min_segment_snps=1100,
     )
     for segments in (result.one_chrom, result.two_chrom):
         assert list(
@@ -613,8 +617,8 @@ def test_inclusive_genetic_gap_on_uniform_map(end, passes):
         ("C1", "C2"),
         (None, None),
         GeneticMap.uniform(rate=3.0517578125, chromosomes=["6"]),
-        cm_threshold=1.0,
-        snp_threshold=2,
+        min_subsegment_cm=1.0,
+        min_segment_snps=2,
     )
     for segments in (result.one_chrom, result.two_chrom):
         if passes:
@@ -637,9 +641,9 @@ def test_zero_max_gap_is_exact(span, expected):
         ("C1", "C2"),
         (None, None),
         genetic_map,
-        cm_threshold=0.0,
+        min_subsegment_cm=0.0,
         max_gap_cm=0.0,
-        snp_threshold=2,
+        min_segment_snps=2,
     )
     assert result.one_chrom["snps"].tolist() == expected
     assert result.two_chrom["snps"].tolist() == expected
@@ -654,8 +658,8 @@ def test_allele_order_matches_and_invalid_alleles_supply_no_support():
         ("C1", "C2"),
         (None, None),
         GeneticMap.uniform(chromosomes=["1"]),
-        cm_threshold=0,
-        snp_threshold=2,
+        min_subsegment_cm=0,
+        min_segment_snps=2,
     )
     for segments in (result.one_chrom, result.two_chrom):
         assert list(
@@ -683,8 +687,8 @@ def test_callback_can_reorder_unnamed_loci(reverse):
         ("C1", "C2"),
         (None, None),
         genetic_map,
-        cm_threshold=0.5,
-        snp_threshold=2,
+        min_subsegment_cm=0.5,
+        min_segment_snps=2,
         filters=[keep],
     )
     for segments in (result.one_chrom, result.two_chrom):
@@ -696,15 +700,20 @@ def test_callback_can_reorder_unnamed_loci(reverse):
 @pytest.mark.parametrize(
     ("option", "error"),
     [
-        ("cm_threshold", ValueError),
+        ("min_subsegment_cm", ValueError),
+        ("min_segment_cm", ValueError),
         ("max_gap_cm", ValueError),
-        ("snp_threshold", TypeError),
+        ("min_segment_snps", TypeError),
         ("max_gap_bp", TypeError),
     ],
 )
 def test_duration_is_not_a_numeric_limit(option, error):
     frame = _matching_frame([10, 20])
-    limits = {"cm_threshold": 0.5, "snp_threshold": 2, option: np.timedelta64(1, "ns")}
+    limits = {
+        "min_subsegment_cm": 0.5,
+        "min_segment_snps": 2,
+        option: np.timedelta64(1, "ns"),
+    }
     with pytest.raises(error, match=option):
         find_shared_dna(
             (frame, frame),
@@ -715,16 +724,47 @@ def test_duration_is_not_a_numeric_limit(option, error):
         )
 
 
+@pytest.mark.parametrize("option", ["min_segment_cm", "max_gap_cm"])
 @pytest.mark.parametrize(
-    ("span", "passes", "callable_span"),
+    "value", [-1, False, "1", np.nan, np.inf, -(10**400), 10**400, Fraction(1, 10**400)]
+)
+def test_invalid_cm_limit(
+    frames: tuple[pd.DataFrame, pd.DataFrame], option: str, value: object
+) -> None:
+    with pytest.raises(ValueError, match=option):
+        find_shared_dna(
+            frames,
+            ("C1", "C2"),
+            (None, None),
+            GeneticMap.uniform(chromosomes=["1"]),
+            min_subsegment_cm=0.75,
+            min_segment_snps=2,
+            **{option: value},
+        )
+
+
+@pytest.mark.parametrize(
+    ("span", "min_subsegment_cm", "min_segment_cm", "passes", "callable_span"),
     [
-        (0.75 - 5e-10, True, True),
-        (1.0 + 5e-10, True, True),
-        (0.75 - 2e-9, False, True),
-        (1.0 + 2e-9, False, False),
+        (0.75 - 5e-10, 0.75, None, True, True),
+        (1.0 + 5e-10, 0.75, None, True, True),
+        (0.75 - 2e-9, 0.75, None, False, True),
+        (1.0 + 2e-9, 0.75, None, False, False),
+        (0.75 - 5e-10, 0.0, 0.75, True, True),
+        (0.75 - 2e-9, 0.0, 0.75, False, True),
+        (0.0, 0.0, 0.0, True, True),
+        (0.0, 0.0, math.ulp(0.0), False, True),
+        (0.0, 0.0, 1e-10, False, True),
+        (1e-10, 0.0, 2e-10, True, True),
     ],
 )
-def test_cm_tolerance_preserves_unrounded_distances(span, passes, callable_span):
+def test_cm_tolerance_preserves_unrounded_distances(
+    span: float,
+    min_subsegment_cm: float,
+    min_segment_cm: float | None,
+    passes: bool,
+    callable_span: bool,
+) -> None:
     frame = _matching_frame([10, 20])
     genetic_map = GeneticMap.from_frames(
         "synthetic",
@@ -735,10 +775,12 @@ def test_cm_tolerance_preserves_unrounded_distances(span, passes, callable_span)
         ("C1", "C2"),
         (None, None),
         genetic_map,
-        cm_threshold=0.75,
-        snp_threshold=2,
+        min_subsegment_cm=min_subsegment_cm,
+        min_segment_snps=2,
+        min_segment_cm=min_segment_cm,
     )
     expected = [span] if passes else []
+    assert result.parameters["min_segment_cm"] == min_segment_cm
     assert result.one_chrom["cMs"].tolist() == expected
     assert result.two_chrom["cMs"].tolist() == expected
     assert result.callable_cm == (span if callable_span else 0)
@@ -772,8 +814,8 @@ def test_isolated_contradictions_stitch_independently(
         ("C1", "C2"),
         (None, None),
         GeneticMap.uniform(chromosomes=["1"]),
-        cm_threshold=0.75,
-        snp_threshold=minimum,
+        min_subsegment_cm=0.75,
+        min_segment_snps=minimum,
     )
     name = "alt1000;rs1000"
     for segments, rsids, counts, stitched in zip(
@@ -804,8 +846,8 @@ def test_stitch_chain_reports_only_discrepancies_in_retained_runs(minimum):
         ("C1", "C2"),
         (None, None),
         GeneticMap.uniform(chromosomes=["1"]),
-        cm_threshold=0.2,
-        snp_threshold=minimum,
+        min_subsegment_cm=0.2,
+        min_segment_snps=minimum,
     )
     for segments, rsids in zip(
         (result.one_chrom, result.two_chrom), result._legacy_rsids(), strict=True
@@ -838,8 +880,8 @@ def test_direct_region_filter_rejects_invalid_endpoints(start, end):
             ("C1", "C2"),
             (None, None),
             GeneticMap.uniform(chromosomes=["1"]),
-            cm_threshold=0,
-            snp_threshold=1,
+            min_subsegment_cm=0,
+            min_segment_snps=1,
             filters=[_ExcludeRegions((("1", start, end),))],
         )
 
@@ -851,8 +893,8 @@ def test_integer_point_exclusion_splits_runs():
         ("C1", "C2"),
         (None, None),
         GeneticMap.uniform(chromosomes=["1"]),
-        cm_threshold=0,
-        snp_threshold=1,
+        min_subsegment_cm=0,
+        min_segment_snps=1,
         filters=[_ExcludeRegions((("1", np.int64(10), np.int64(10)),))],
     )
     for segments in (result.one_chrom, result.two_chrom):

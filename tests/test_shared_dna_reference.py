@@ -20,8 +20,11 @@ _Segment = tuple[str, int, int, float, int]
 def _match(
     points: Mapping[int, float],
     *,
-    cm_threshold: float = 0.5,
-    snp_threshold: int = 2,
+    min_subsegment_cm: float = 0.5,
+    min_segment_snps: int = 2,
+    min_segment_cm: float | None = None,
+    max_gap_cm: float = 1.0,
+    max_gap_bp: int = 1_000_000,
     excluded: tuple[int, int] | None = None,
     regions: tuple[str, ...] = ("1",),
     unknown_sex: str | None = None,
@@ -53,10 +56,11 @@ def _match(
     return find_shared_dna(
         align(encoded, sexes=sexes),
         genetic_map,
-        cm_threshold=cm_threshold,
-        snp_threshold=snp_threshold,
-        max_gap_cm=1.0,
-        max_gap_bp=1_000_000,
+        min_subsegment_cm=min_subsegment_cm,
+        min_segment_snps=min_segment_snps,
+        min_segment_cm=min_segment_cm,
+        max_gap_cm=max_gap_cm,
+        max_gap_bp=max_gap_bp,
         filters=filters,
     )
 
@@ -105,18 +109,18 @@ def test_missing_and_unassayed_loci_inside_and_at_ends() -> None:
 
 
 @pytest.mark.parametrize(
-    ("cm_threshold", "snp_threshold", "passes"),
+    ("min_subsegment_cm", "min_segment_snps", "passes"),
     [(1.0, 3, True), (1.25, 3, False), (1.0, 4, False)],
 )
 def test_thresholds_after_large_gap(
-    cm_threshold: float, snp_threshold: int, passes: bool
+    min_subsegment_cm: float, min_segment_snps: int, passes: bool
 ) -> None:
     # The isolated first SNP contributes nothing. Three SNPs span 101 - 100 = 1 cM.
     points = {100: 0, 200: 100, 300: 100.5, 400: 101}
     result = _match(
         points,
-        cm_threshold=cm_threshold,
-        snp_threshold=snp_threshold,
+        min_subsegment_cm=min_subsegment_cm,
+        min_segment_snps=min_segment_snps,
         M1=dict.fromkeys(points, "AA"),
         C1=dict.fromkeys(points, "AG"),
     )
@@ -209,19 +213,19 @@ def test_only_second_copy_needs_stitching() -> None:
     )
 
 
-@pytest.mark.parametrize("snp_threshold", [6, 7])
-def test_stitch_chain_before_snp_threshold(snp_threshold: int) -> None:
+@pytest.mark.parametrize("min_segment_snps", [6, 7])
+def test_stitch_chain_before_counting_support(min_segment_snps: int) -> None:
     # Three 0.5 cM runs plus two 1 cM bridges span 3.5 cM with 2 + 2 + 2 SNPs.
     points = {100: 0, 200: 0.5, 300: 1, 400: 1.5, 500: 2, 600: 2.5, 700: 3, 800: 3.5}
     calls = dict.fromkeys(points, "AA")
     result = _match(
         points,
-        snp_threshold=snp_threshold,
+        min_segment_snps=min_segment_snps,
         rsids={300: "rs9", 600: "rs2"},
         C1=calls,
         C2=calls | {300: "CC", 600: "CC"},
     )
-    if snp_threshold == 7:
+    if min_segment_snps == 7:
         _check(result, callable_cm=3.5, total_cm=0)
         return
     both = [("1", 100, 800, 3.5, 6)]
@@ -370,3 +374,127 @@ def test_x_cannot_cross_second_pseudoautosomal_region() -> None:
     )
     both = [("X", 154_431_043, 154_931_043, 0.5, 2)]
     _check(result, callable_cm=0, total_cm=None, one=both, two=both)
+
+
+@pytest.mark.parametrize("minimum", [1.5, 1.500000002])
+def test_minimum_after_stitching(minimum: float) -> None:
+    points = {10: 0.0, 20: 0.5, 30: 0.75, 40: 1.0, 50: 1.5}
+    calls = dict.fromkeys(points, "AA")
+    result = _match(
+        points,
+        min_segment_snps=4,
+        min_segment_cm=minimum,
+        rsids={30: "rs1"},
+        C1=calls,
+        C2={**calls, 30: "CC"},
+    )
+
+    # Two 0.5 cM runs plus the 0.5 cM bridge give 1.5 cM on four supports.
+    if minimum == 1.5:
+        segment = [("1", 10, 50, 1.5, 4)]
+        _check(
+            result,
+            callable_cm=1.5,
+            total_cm=3.0,
+            one=segment,
+            two=segment,
+            discrepancies=(("1", 30, "rs1"),),
+            legacy=(("rs1",), ("rs1",)),
+        )
+    else:
+        _check(result, callable_cm=1.5, total_cm=0.0)
+
+
+@pytest.mark.parametrize("minimum", [None, 3.0])
+def test_minimum_on_nested_matches(minimum: float | None) -> None:
+    points = {
+        10: 0.0,
+        20: 0.5,
+        30: 1.0,
+        40: 1.25,
+        50: 1.5,
+        60: 2.0,
+        70: 2.25,
+        80: 2.5,
+        90: 3.0,
+    }
+    calls = dict.fromkeys(points, "AA")
+    result = _match(
+        points,
+        min_segment_snps=6,
+        min_segment_cm=minimum,
+        rsids={40: "rs1", 70: "rs2"},
+        C1=calls,
+        C2={**calls, 10: "AC", 40: "CC", 70: "AC"},
+    )
+
+    # AC supports one allele at 10 and 70. Identity starts 0.5 cM later
+    # and joins three 0.5 cM runs across two 0.5 cM gaps.
+    one = [("1", 10, 90, 3.0, 8)]
+    if minimum is None:
+        _check(
+            result,
+            callable_cm=3.0,
+            total_cm=5.5,
+            one=one,
+            two=[("1", 20, 90, 2.5, 6)],
+            discrepancies=(("1", 40, "rs1"), ("1", 70, "rs2")),
+            legacy=(("rs1",), ("rs1", "rs2")),
+        )
+    else:
+        _check(
+            result,
+            callable_cm=3.0,
+            total_cm=3.0,
+            one=one,
+            discrepancies=(("1", 40, "rs1"),),
+            legacy=(("rs1",), ()),
+        )
+
+
+@pytest.mark.parametrize(
+    ("midpoint", "max_gap_cm", "max_gap_bp", "callable_cm", "joined"),
+    [
+        (None, 1.0, 20, 2.0, True),
+        ("CC", 1.0, 20, 2.0, True),
+        (None, 0.5, 20, 1.0, False),
+        ("CC", 0.5, 20, 2.0, False),
+        (None, 1.0, 19, 1.0, False),
+        ("CC", 1.0, 19, 2.0, False),
+    ],
+)
+def test_gap_across_midpoint(
+    midpoint: str | None,
+    max_gap_cm: float,
+    max_gap_bp: int,
+    callable_cm: float,
+    joined: bool,
+) -> None:
+    points = {10: 0.0, 20: 0.5, 30: 1.0, 40: 1.5, 50: 2.0}
+    calls = dict.fromkeys(points, "AA")
+    result = _match(
+        points,
+        max_gap_cm=max_gap_cm,
+        max_gap_bp=max_gap_bp,
+        rsids={30: "rs1"},
+        C1=calls,
+        C2={**calls, 30: midpoint},
+    )
+
+    # Supports 20 and 40 are 1 cM and 20 bp apart. A called midpoint
+    # halves both distances for callability alone, preserving all 2 cM.
+    segments = (
+        [("1", 10, 50, 2.0, 4)]
+        if joined
+        else [("1", 10, 20, 0.5, 2), ("1", 40, 50, 0.5, 2)]
+    )
+    bridged = joined and midpoint == "CC"
+    _check(
+        result,
+        callable_cm=callable_cm,
+        total_cm=4.0 if joined else 2.0,
+        one=segments,
+        two=segments,
+        discrepancies=(("1", 30, "rs1"),) if bridged else (),
+        legacy=(("rs1",), ("rs1",)) if bridged else ((), ()),
+    )
