@@ -91,7 +91,7 @@ def test_parent_child(ln):
     assert len(d["two_chrom_shared_dna"]) == 0
     assert len(d["one_chrom_discrepant_snps"]) == 0
     assert len(d["two_chrom_discrepant_snps"]) == 0
-    assert len(ln.find_discordant_snps(ind1, ind2)) == 0
+    assert len(ln.find_discordant_snps(ind2, ind1)) == 0
 
 
 def test_parent_child_discordant_snps(ln):
@@ -111,7 +111,7 @@ def test_parent_child_discordant_snps(ln):
     ind1 = _create_individual(ln, "M1", parent)
     ind2 = _create_individual(ln, "C1", child)
 
-    assert ln.find_discordant_snps(ind1, ind2).index.tolist() == close + isolated
+    assert ln.find_discordant_snps(ind2, ind1).index.tolist() == close + isolated
 
     # The 0.88 cM run qualifies for stitching. The shorter run between the
     # second and third alterations does not.
@@ -172,6 +172,6 @@ def test_siblings(ln):
     assert d["one_chrom_discrepant_snps"].tolist() == ["rs87255"]
     assert len(d["two_chrom_discrepant_snps"]) == 0
     discordant = ln.find_discordant_snps(ind1, ind2)
-    assert len(discordant) == 7449
+    assert len(discordant) == 7001  # The 448 mismatches on Y are excluded.
     in_shared_dna = _in_segments(discordant["chrom"], discordant["pos"], one_chrom)
     assert discordant.index[in_shared_dna].tolist() == ["rs87255"]

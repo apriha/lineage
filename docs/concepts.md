@@ -306,9 +306,14 @@ a person produces requires other data.
 :::
 
 ## Discordant SNPs
-**Discordant SNPs** are positions where the reported genotypes don't follow expected
-inheritance patterns (Mendelian inheritance). For example, a parent with `AA` and a child
-with `GG` share no allele at that SNP.
+A **discordant SNP** is a position where the child could not have inherited
+the reported alleles from the tested parent or parents. On an autosome, a
+child with `GG` cannot have received either copy from a parent with `AA`.
+
+With both parents tested, the child must be able to receive one allele from
+each. A child with `AG` shares `A` with two `AC` parents, but neither can
+supply `G`. With just one `AC` parent tested, the untested parent could have
+supplied `G`.
 
 Several factors can explain a discordant SNP.
 
@@ -319,11 +324,11 @@ Several factors can explain a discordant SNP.
 A large number of discordant SNPs may indicate data quality problems
 or that the individuals may not have the expected biological relationship.
 
-`find_discordant_snps` checks parent-child inheritance even outside shared segments.
+`find_discordant_snps` matches calls by GRCh37 chromosome and position,
+even when the SNP IDs differ.
 
 ```python
->>> discordant = l.find_discordant_snps(parent, child)  # doctest: +SKIP
->>> len(discordant)  # doctest: +SKIP
+>>> discordant = l.find_discordant_snps(child, parent)  # doctest: +SKIP
 ```
 
 ## Interpreting Results

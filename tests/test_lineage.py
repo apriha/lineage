@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import tempfile
 from contextlib import chdir
@@ -7,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from lineage import PILEUP_REGIONS, Lineage
+from lineage import PILEUP_REGIONS, Individual, Lineage
 from lineage.maps import GeneticMap
 from lineage.reconstruction.encoding import encode as _encode
 from tests import BaseLineageTestCase
@@ -25,6 +27,13 @@ class TestLineage(BaseLineageTestCase):
         ind._snps = snps
 
         return ind
+
+    def _discordance_people(self, frame: pd.DataFrame) -> list[Individual]:
+        """Use each column after chrom and pos as one participant's calls."""
+        return [
+            self.get_discordant_snps(self.l.create_individual(name), frame)
+            for name in frame.columns[2:]
+        ]
 
     def _generate_test_genetic_map(
         self,
@@ -199,99 +208,144 @@ class TestLineage(BaseLineageTestCase):
             self._assert_exists(files, [4])
             self._assert_does_not_exist(files, list(range(4)))
 
-    def test_find_discordant_snps(self):
+    def test_find_discordant_snps(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             ln = Lineage(output_dir=tmpdir)
             df = pd.read_csv(
                 "tests/input/discordant_snps.csv",
-                skiprows=1,
                 na_values="--",
-                names=["rsid", "chrom", "pos", "ind1", "ind2", "ind3"],
-                index_col=0,
+                index_col="rsid",
                 dtype={"chrom": object, "pos": np.int64},
             )
+            child, mother, father = self._discordance_people(df)
+            pair = ln.find_discordant_snps(child, mother, save_output=True)
+            trio = ln.find_discordant_snps(child, mother, father, save_output=True)
+            assert pair.index.tolist() == [
+                "rs34",
+                "rs47",
+                "rs48",
+                "rs49",
+                "rs50",
+                "rs106",
+                "rs110",
+                "rs111",
+                "rs112",
+                "rs113",
+            ]
+            assert trio.index.tolist() == [
+                "rs30",
+                "rs34",
+                "rs38",
+                "rs42",
+                "rs46",
+                "rs47",
+                "rs48",
+                "rs49",
+                "rs50",
+                "rs60",
+                "rs75",
+                "rs85",
+                "rs100",
+                "rs102",
+                "rs106",
+                "rs110",
+                "rs111",
+                "rs112",
+                "rs113",
+                "rs114",
+                "rs118",
+                "rs122",
+            ]
+            for names, result in (("C1_M1", pair), ("C1_M1_F1", trio)):
+                path = Path(tmpdir) / f"discordant_snps_{names}_GRCh37.csv"
+                saved = pd.read_csv(
+                    path,
+                    comment="#",
+                    index_col="rsid",
+                    na_values="--",
+                    dtype={"rsid": str, **result.dtypes.to_dict()},
+                )
+                pd.testing.assert_frame_equal(saved, result)
 
-            ind1 = self.get_discordant_snps(ln.create_individual("ind1"), df)
-            ind2 = self.get_discordant_snps(ln.create_individual("ind2"), df)
-            ind3 = self.get_discordant_snps(ln.create_individual("ind3"), df)
+    def test_discordance_validates_build_before_processing(self) -> None:
+        builds: dict[str, int | None] = {"C1": 37, "M1": 37, "F1": 37}
+        people = self._discordance_people(
+            pd.DataFrame(
+                {"chrom": "1", "pos": 1, "C1": "AA", "M1": "GG", "F1": "GG"},
+                index=["rs1"],
+            )
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(Individual, "build", property(lambda ind: builds[ind.name])),
+            patch.object(Individual, "remap") as remap,
+        ):
+            ln = Lineage(output_dir=tmpdir)
+            for name in builds:
+                for build in (36, 38, 0, None):
+                    builds[name] = build
+                    with (
+                        self.subTest(name=name, build=build),
+                        self.assertRaisesRegex(ValueError, f"{name}.*GRCh37"),
+                    ):
+                        ln.find_discordant_snps(*people, save_output=True)
+                builds[name] = 37
+            assert list(Path(tmpdir).iterdir()) == []
+        remap.assert_not_called()
 
-            df_ind1_ind2 = ln.find_discordant_snps(ind1, ind2, save_output=True)
-            df_ind1_ind2_ind3 = ln.find_discordant_snps(
-                ind1, ind2, ind3, save_output=True
-            )
+    def test_discordance_rejects_duplicate_names_and_column_collisions(self) -> None:
+        child, first_parent, second_parent = [
+            self.simulate_snps(self.l.create_individual(name), pos_max=2)
+            for name in ("C1", "M-1", "M_1")
+        ]
+        with self.assertRaisesRegex(ValueError, "Duplicate participant name"):
+            self.l.find_discordant_snps(child, child)
+        with self.assertRaisesRegex(ValueError, "Duplicate genotype column"):
+            self.l.find_discordant_snps(child, first_parent, second_parent)
 
-            pd.testing.assert_index_equal(
-                pd.Index(
-                    [
-                        "rs34",
-                        "rs47",
-                        "rs48",
-                        "rs49",
-                        "rs50",
-                        "rs106",
-                        "rs110",
-                        "rs111",
-                        "rs112",
-                        "rs113",
-                        "rs137",
-                        "rs140",
-                        "rs141",
-                        "rs144",
-                        "rs146",
-                        "rs147",
-                    ],
-                    name="rsid",
-                ),
-                df_ind1_ind2.index,
-            )
+    def test_all_discordant_rows_are_independent(self) -> None:
+        df = pd.DataFrame(
+            {"chrom": "1", "pos": [1, 2], "C1": "AA", "M1": "GG"},
+            index=pd.Index(["1:1", "1:2"], name="rsid"),
+        )
+        child, mother = self._discordance_people(df)
+        result = self.l.find_discordant_snps(child, mother)
+        assert result.index.isna().tolist() == [True, True]
+        assert result["pos"].tolist() == [1, 2]
+        result["genotype_C1"].array[0] = "TT"
+        result["pos"].array[0] = 3
+        index = result.index.to_numpy()
+        index.setflags(write=True)
+        index[0] = "rs3"
+        assert child.snps["genotype"].tolist() == ["AA", "AA"]
+        assert child.snps["pos"].tolist() == [1, 2]
+        assert child.snps.index.tolist() == ["1:1", "1:2"]
+        mother.snps["genotype"].array[1] = "CC"
+        assert result["genotype_M1"].tolist() == ["GG", "GG"]
 
-            pd.testing.assert_index_equal(
-                pd.Index(
-                    [
-                        "rs30",
-                        "rs34",
-                        "rs38",
-                        "rs42",
-                        "rs46",
-                        "rs47",
-                        "rs48",
-                        "rs49",
-                        "rs50",
-                        "rs60",
-                        "rs75",
-                        "rs85",
-                        "rs100",
-                        "rs102",
-                        "rs106",
-                        "rs110",
-                        "rs111",
-                        "rs112",
-                        "rs113",
-                        "rs114",
-                        "rs118",
-                        "rs122",
-                        "rs135",
-                        "rs137",
-                        "rs139",
-                        "rs140",
-                        "rs141",
-                        "rs142",
-                        "rs144",
-                        "rs146",
-                        "rs147",
-                        "rs148",
-                    ],
-                    name="rsid",
-                ),
-                df_ind1_ind2_ind3.index,
-            )
-
-            assert os.path.exists(
-                os.path.join(tmpdir, "discordant_snps_ind1_ind2_GRCh37.csv")
-            )
-            assert os.path.exists(
-                os.path.join(tmpdir, "discordant_snps_ind1_ind2_ind3_GRCh37.csv")
-            )
+    def test_discordance_exclusions_and_empty_schema(self) -> None:
+        df = pd.DataFrame(
+            {
+                "chrom": ["1", "1", "1", "1", "1", "1", "X", "Y", "MT"],
+                "pos": [1, 2, 3, 4, 5, 6, 60_001, 1, 1],
+                "C1": ["AG", "AA", "ID", "BB", None, "A", "AG", "AA", "A"],
+                "M1": ["GA", "AG", "AA", "AA", "AA", "G", "CC", "GG", "G"],
+            },
+            index=pd.Index([f"rs{i}" for i in range(1, 10)], name="rsid"),
+        )
+        child, mother = self._discordance_people(df)
+        expected = pd.DataFrame(
+            {
+                "chrom": pd.Series(dtype=object),
+                "pos": pd.Series(dtype=np.uint32),
+                "genotype_C1": pd.Series(dtype=object),
+                "genotype_M1": pd.Series(dtype=object),
+            },
+            index=pd.Index([], name="rsid", dtype=str),
+        )
+        pd.testing.assert_frame_equal(
+            self.l.find_discordant_snps(child, mother), expected
+        )
 
     def test_find_shared_dna_one_ind(self):
         self.run_find_shared_dna_test(self._test_find_shared_dna_one_ind)
@@ -874,21 +928,6 @@ class TestLineage(BaseLineageTestCase):
                 "ind1_ind2_ind3", exist="plots", output_dir=tmpdir
             )
 
-    def test_allele_comparisons(self):
-        genotypes1 = pd.Series(["AG", "AG", "AA", "A", "A", "A", "ID", None])
-        genotypes2 = pd.Series(["GA", "CT", "AG", "A", "G", "AG", "DI", "AA"])
-        alleles1 = Lineage._get_alleles(genotypes1)
-        alleles2 = Lineage._get_alleles(genotypes2)
-
-        np.testing.assert_array_equal(
-            Lineage._no_shared_allele(alleles1, alleles2),
-            [False, True, False, False, True, False, False, True],
-        )
-        np.testing.assert_array_equal(
-            Lineage._is_discordant(genotypes1, genotypes2),
-            [False, True, False, False, True, False, False, False],
-        )
-
     def _generate_test_cytoBand_hg19_bands(self):
         return pd.DataFrame(
             {
@@ -1240,33 +1279,55 @@ class TestLineage(BaseLineageTestCase):
                 self._assert_autosomal_segment(d[f"{key}_shared_dna"], snps=11_059)
                 assert d[f"{key}_discrepant_snps"].empty
 
-    def test_find_discordant_snps_exclude_strand_ambiguous(self):
-        ln = Lineage()
+    def test_find_discordant_snps_exclude_strand_ambiguous(self) -> None:
         df = pd.DataFrame(
             {
                 "chrom": "1",
-                "pos": [1, 2, 3, 4],
-                # rs1 (A/T) and rs3 (C/G) are strand-ambiguous; rs2 (A/G) is not
-                "ind1": ["AA", "AA", "CC", "AG"],
-                "ind2": ["TT", "GG", "GG", "AG"],
-                "ind3": ["TT", "GG", "GG", "AG"],
+                "pos": [1, 2, 3, 4, 5],
+                "C1": ["AA", "AA", "CC", "AG", "GA"],
+                "M1": ["TT", "GG", "GG", "AG", "TC"],
+                "F1": ["TT", "GG", "GG", "AG", None],
             },
-            index=pd.Index(["rs1", "rs2", "rs3", "rs4"], name="rsid"),
+            index=pd.Index(["rs1", "rs2", "rs3", "rs4", "rs5"], name="rsid"),
         )
+        child, mother, father = self._discordance_people(df)
+        find = self.l.find_discordant_snps
+        assert find(child, mother).index.tolist() == ["rs1", "rs2", "rs3", "rs5"]
+        for result in (
+            find(child, mother, exclude_strand_ambiguous=True),
+            find(child, mother, father, exclude_strand_ambiguous=True),
+        ):
+            assert result.index.tolist() == ["rs2", "rs5"]
+            assert result.loc["rs5", ["genotype_C1", "genotype_M1"]].tolist() == [
+                "AG",
+                "CT",
+            ]
 
-        ind1 = self.get_discordant_snps(ln.create_individual("ind1"), df)
-        ind2 = self.get_discordant_snps(ln.create_individual("ind2"), df)
-        ind3 = self.get_discordant_snps(ln.create_individual("ind3"), df)
-
-        pd.testing.assert_index_equal(
-            ln.find_discordant_snps(ind1, ind2).index,
-            pd.Index(["rs1", "rs2", "rs3"], name="rsid"),
+    def test_discordance_filters_sons_x_using_only_child_and_mother(self) -> None:
+        df = pd.DataFrame(
+            {
+                "chrom": "X",
+                "pos": [1, 2, 3],
+                "C2": ["AA", "CC", "G"],
+                "M1": ["TT", "AA", "GA"],
+                "F1": ["GG", "TT", "A"],
+            },
+            index=pd.Index(["rs1", "rs2", "rs3"], name="rsid"),
         )
-        for result in [
-            ln.find_discordant_snps(ind1, ind2, exclude_strand_ambiguous=True),
-            ln.find_discordant_snps(ind1, ind2, ind3, exclude_strand_ambiguous=True),
-        ]:
-            pd.testing.assert_index_equal(result.index, pd.Index(["rs2"], name="rsid"))
+        son, mother, father = self._discordance_people(df)
+        result = self.l.find_discordant_snps(
+            son, father, mother, exclude_strand_ambiguous=True
+        )
+        # The father's G cannot resolve the A/T ambiguity at rs1.
+        assert result.index.tolist() == ["rs2"]
+        assert result.loc["rs2"].tolist() == ["X", 2, "C", "T", "AA"]
+
+        unknown = self.get_discordant_snps(self.l.create_individual("F1"), df.iloc[:0])
+        result = self.l.find_discordant_snps(
+            son, unknown, mother, exclude_strand_ambiguous=True
+        )
+        assert result.index.tolist() == ["rs2"]
+        assert pd.isna(result.at["rs2", "genotype_F1"])
 
     def test_find_shared_dna_excludes_gap_before_segment_start(self):
         # 100 discordant SNPs at 1.0-1.1 Mb, a 20 cM gap, then 1250 matching SNPs

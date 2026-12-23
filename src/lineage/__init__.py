@@ -11,16 +11,18 @@ import importlib.metadata
 import logging
 import os
 import re
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 import pandas as pd
 from snps.utils import Parallelizer, create_dir, save_df_as_csv
 
-from lineage.discordance import _find_discordant_snps, _is_discordant
+from lineage.discordance import _find_discordant_snps
 from lineage.exceptions import LineageError as _LineageError
 from lineage.generator import SyntheticRelatedGenerator as SyntheticRelatedGenerator
 from lineage.genes import _compute_shared_genes
 from lineage.individual import Individual
+from lineage.reconstruction.encoding import _Calls
 from lineage.reconstruction.encoding import align as _align
 from lineage.reconstruction.encoding import encode as _encode
 from lineage.resources import ResourceProvider as _ResourceProvider
@@ -28,10 +30,7 @@ from lineage.resources import Resources, _UnknownMap
 from lineage.shared_dna import (
     _ExcludeRegions,
     _exclusion_bounds,
-    _get_alleles,
-    _is_strand_ambiguous,
     _keep_strand_unambiguous,
-    _no_shared_allele,
 )
 from lineage.shared_dna import (
     find_shared_dna as _find_shared_dna,
@@ -57,6 +56,31 @@ logger = logging.getLogger(__name__)
 #: in the genome. Shared DNA there may reflect distant rather than recent ancestry. For use
 #: with ``exclude_regions`` of ``Lineage.find_shared_dna``, which lists the sources.
 PILEUP_REGIONS = (("6", 28477797, 33448354), "8p23.1", "17q21.31")
+
+
+def _validate_individuals(individuals: Sequence[Individual]) -> None:
+    """Check participant names and builds before loading data or resources."""
+    names: set[str] = set()
+    for ind in individuals:
+        if ind.name in names:
+            raise ValueError(f"Duplicate participant name {ind.name!r}")
+        names.add(ind.name)
+        if ind.build != 37:
+            raise ValueError(
+                f"{ind.name!r} has genome build {ind.build!r}. Supply GRCh37 SNP input."
+            )
+
+
+def _aligned_calls(
+    individuals: Mapping[str, Individual],
+) -> Mapping[str, Mapping[str, _Calls]]:
+    """Return aligned calls by participant and chromosome."""
+    sex_by_label = {sex.value: sex for sex in _Sex}
+    sexes = {name: sex_by_label.get(ind.sex) for name, ind in individuals.items()}
+    people = {
+        name: _encode(ind.snps, sex=sexes[name])[0] for name, ind in individuals.items()
+    }
+    return _align(people, sexes=sexes)
 
 
 class Lineage:
@@ -161,54 +185,64 @@ class Lineage:
 
     def find_discordant_snps(
         self,
-        individual1,
-        individual2,
-        individual3=None,
-        save_output=False,
+        individual1: Individual,
+        individual2: Individual,
+        individual3: Individual | None = None,
+        save_output: bool = False,
         *,
-        exclude_strand_ambiguous=False,
-    ):
-        """Find discordant SNPs between two or three individuals.
+        exclude_strand_ambiguous: bool = False,
+    ) -> pd.DataFrame:
+        """Find loci incompatible with Mendelian inheritance.
+
+        Compare forward-strand GRCh37 calls by chromosome and position on
+        autosomes and X outside the pseudoautosomal regions. Allele order
+        is ignored. A missing call or untested parent permits any allele.
 
         Parameters
         ----------
         individual1 : Individual
-            reference individual (child if `individual2` and `individual3` are parents)
+            Child.
         individual2 : Individual
-            comparison individual
-        individual3 : Individual
-            other parent if `individual1` is child and `individual2` is a parent
+            Either parent.
+        individual3 : Individual or None, optional
+            Other parent, if tested.
         save_output : bool
-            specifies whether to save output to a CSV file in the output directory
+            Save a nonempty result as a CSV file in the output directory.
         exclude_strand_ambiguous : bool
-            exclude SNPs where the alleles observed are exactly A and T, or exactly C and G; a
-            strand flip can't be told apart from a true difference there, so both are excluded
+            Apply the strand exclusion in ``find_shared_dna`` to the child and
+            contributing parents only.
 
         Returns
         -------
         pandas.DataFrame
-            discordant SNPs and associated genetic data
+            One row per discordant locus sorted by chromosome and position.
+            The ``rsid`` index joins distinct names with ``;`` and is missing
+            for unnamed loci. Columns are ``chrom``, ``pos``, then one
+            ``genotype_<name>`` per individual in argument order. Complete
+            calls use ACGT order, with one base for male X.
 
-        References
-        ----------
-        1. David Pike, "Search for Discordant SNPs in Parent-Child
-           Raw Data Files," David Pike's Utilities,
-           http://www.math.mun.ca/~dapike/FF23utils/pair-discord.php
-        2. David Pike, "Search for Discordant SNPs when given data
-           for child and both parents," David Pike's Utilities,
-           http://www.math.mun.ca/~dapike/FF23utils/trio-discord.php
+        Raises
+        ------
+        ValueError
+            If the name or build checks in ``find_shared_dna`` fail, or if
+            two names produce the same genotype column.
         """
         individuals = [individual1, individual2]
         if individual3 is not None:
             individuals.append(individual3)
-        self._remap_snps_to_GRCh37(individuals)
+        _validate_individuals(individuals)
+        participants = {ind.get_var_name(): ind for ind in individuals}
+        if len(participants) != len(individuals):
+            raise ValueError(
+                "Duplicate genotype column after cleaning participant names"
+            )
 
-        people = [(ind.get_var_name(), ind.snps) for ind in individuals]
         df = _find_discordant_snps(
-            people, exclude_strand_ambiguous=exclude_strand_ambiguous
+            _aligned_calls(participants),
+            exclude_strand_ambiguous=exclude_strand_ambiguous,
         )
         if save_output:
-            names = "_".join(name for name, _ in people)
+            names = "_".join(participants)
             save_df_as_csv(
                 df,
                 self._output_dir,
@@ -355,15 +389,7 @@ class Lineage:
         two_chrom_discrepant_snps = pd.Index([])
 
         if len(individuals) >= 2:
-            names: set[str] = set()
-            for ind in individuals:
-                if ind.name in names:
-                    raise ValueError(f"Duplicate participant name {ind.name!r}")
-                names.add(ind.name)
-                if ind.build != 37:
-                    raise ValueError(
-                        f"{ind.name!r} has genome build {ind.build!r}. Supply GRCh37 SNP input."
-                    )
+            _validate_individuals(individuals)
 
         exclude_regions = self._resolve_regions(exclude_regions)
 
@@ -399,13 +425,8 @@ class Lineage:
         if exclude_regions:
             filters.append(_ExcludeRegions(tuple(exclude_regions)))
 
-        sex_by_label = {"Male": _Sex.MALE, "Female": _Sex.FEMALE}
-        sexes = {ind.name: sex_by_label.get(ind.sex) for ind in individuals}
-        people = {
-            ind.name: _encode(ind.snps, sex=sexes[ind.name])[0] for ind in individuals
-        }
         result = _find_shared_dna(
-            _align(people, sexes=sexes),
+            _aligned_calls({ind.name: ind for ind in individuals}),
             resolved_map,
             min_subsegment_cm=min_subsegment_cm,
             min_segment_snps=min_segment_snps,
@@ -548,11 +569,6 @@ class Lineage:
             "two_chrom_discrepant_snps": two_chrom_discrepant_snps,
         }
 
-    _get_alleles = staticmethod(_get_alleles)
-    _no_shared_allele = staticmethod(_no_shared_allele)
-    _is_strand_ambiguous = staticmethod(_is_strand_ambiguous)
-    _is_discordant = staticmethod(_is_discordant)
-
     def _resolve_regions(self, regions):
         """Resolve regions to ``(chrom, start, end)`` tuples of Build 37 coordinates.
 
@@ -657,13 +673,6 @@ class Lineage:
             )
 
         return resolved
-
-    def _remap_snps_to_GRCh37(self, individuals):
-        for ind in individuals:
-            if ind is None:
-                continue
-
-            ind.remap(37)
 
     def _get_csv_header(self):
         return (

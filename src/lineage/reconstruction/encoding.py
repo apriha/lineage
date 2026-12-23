@@ -173,6 +173,11 @@ class _Calls:
         object.__setattr__(self, "phase_set", _readonly(checked_sets))
         object.__setattr__(self, "kinds", _readonly(checked_kinds))
 
+    @property
+    def copies(self) -> int:
+        """Return the number of chromosome copies at every locus in the block."""
+        return int(_copies_of(self.allowed[:1])[0])
+
     def __reduce__(self) -> tuple[type[Self], _Fields]:
         return (type(self), (self.loci, self.allowed, self.phase_set, self.kinds))
 
@@ -944,7 +949,7 @@ def align(
                 copies = _copies(chrom, sexes[name])
                 if copies is None:
                     raise ValueError(f"{name!r} has an X block but no known sex")
-                given_copies = int(_copies_of(calls.allowed[:1])[0])
+                given_copies = calls.copies
                 if given_copies != copies:
                     raise ValueError(
                         f"The X block of {name!r} has {given_copies} copies, but a "
