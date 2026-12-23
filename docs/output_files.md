@@ -9,35 +9,24 @@ argument to the associated method.
 See [here](https://snps.readthedocs.io/en/latest/output_files.html#save-snps).
 
 ## Find Discordant SNPs
-Discordant SNPs between two or three individuals can be identified with
-{meth}`~lineage.Lineage.find_discordant_snps`. One CSV file is optionally output when
-`save_output=True`.
+With `save_output=True`, {meth}`~lineage.Lineage.find_discordant_snps` writes
+a CSV file if it finds any discordant positions. Each row gives one GRCh37
+position and the genotypes in argument order, starting with the child.
+Alleles appear in alphabetical order. `--` marks a missing call or SNP ID.
 
 ### discordant_snps_\<name1\>_\<name2\>_GRCh37.csv
-Where `name1` is the name of the first {class}`~lineage.individual.Individual` and
-`name2` is the name of the second {class}`~lineage.individual.Individual`.
+`name1` identifies the child and `name2` the tested parent.
 
 | Column | Description |
 |--------|-------------|
-| rsid | SNP ID |
+| rsid | Distinct SNP IDs at this position, sorted and joined with `;` |
 | chrom | Chromosome of SNP |
 | pos | Position of SNP |
-| genotype_\<name1\> | Genotype of first individual |
-| genotype_\<name2\> | Genotype of second individual |
+| genotype_\<name1\> | Child's genotype |
+| genotype_\<name2\> | Parent's genotype |
 
 ### discordant_snps_\<name1\>_\<name2\>_\<name3\>_GRCh37.csv
-Where `name1` is the name of the first {class}`~lineage.individual.Individual`,
-`name2` is the name of the second {class}`~lineage.individual.Individual`, and `name3` is
-the name of the third {class}`~lineage.individual.Individual`.
-
-| Column | Description |
-|--------|-------------|
-| rsid | SNP ID |
-| chrom | Chromosome of SNP |
-| pos | Position of SNP |
-| genotype_\<name1\> | Genotype of first individual |
-| genotype_\<name2\> | Genotype of second individual |
-| genotype_\<name3\> | Genotype of third individual |
+The file adds a final `genotype_<name3>` column for the second parent.
 
 ## Find Shared DNA
 Shared DNA between two or more individuals can be identified with

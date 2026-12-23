@@ -88,10 +88,11 @@ providing access to all SNPs properties and methods:
 ```
 
 ### Find Discordant SNPs
-Identify SNPs inconsistent with Mendelian inheritance between parent and child:
+Find positions where the child's genotype is incompatible with the parents'
+calls. Supply GRCh37 data for the child first, followed by one or both parents.
 
 ```python
->>> discordant_snps = l.find_discordant_snps(parent, child, save_output=True)  # doctest: +SKIP
+>>> discordant_snps = l.find_discordant_snps(child, parent, save_output=True)  # doctest: +SKIP
 ```
 
 The example datasets include a small number of simulated genotyping errors (~0.01%) to

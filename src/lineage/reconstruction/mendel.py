@@ -22,7 +22,6 @@ from lineage.reconstruction.encoding import (
     _UNRESTRICTED,
     _Bools,
     _Calls,
-    _copies_of,
     _DerivedCalls,
     _dosage,
     _has_inferred_kinds,
@@ -83,7 +82,7 @@ def transmit(
             continue
         if calls.loci is not child.loci:
             raise ValueError(f"The {role} must share the child's Loci axis")
-        if _copies_of(calls.allowed[:1])[0] != expected:
+        if calls.copies != expected:
             raise ValueError(
                 f"The {role} must have {expected} copies in region {region}"
             )

@@ -16,7 +16,7 @@ import pandas as pd
 from lineage import _grch37
 from lineage.maps import GeneticMap
 from lineage.reconstruction._validation import _integer
-from lineage.reconstruction.encoding import _Calls, _copies_of, _dosage
+from lineage.reconstruction.encoding import _BASES, _Bools, _Calls, _dosage
 from lineage.results import SharedDNA, _copy_frame
 from lineage.types import SegmentFilter
 
@@ -123,7 +123,7 @@ def find_shared_dna(
     for chrom, calls in axes.items():
         loci = calls[0].loci
         dosage = [_dosage(call.allowed) for call in calls]
-        copies = [int(_copies_of(call.allowed[:1])[0]) for call in calls]
+        copies = [call.copies for call in calls]
         keep_rows = np.ones(len(loci.pos), dtype=bool)
         for dose, count in zip(dosage, copies, strict=True):
             keep_rows &= _complete_calls(dose, count)
@@ -318,14 +318,7 @@ def _filter_masks(
             {"chrom": chrom, "pos": loci.pos}, index=pd.Index(rsids, name="rsid")
         )
         for i, call in enumerate(calls):
-            dosage = _dosage(call.allowed)
-            complete = _complete_calls(dosage, int(_copies_of(call.allowed[:1])[0]))
-            genotype = np.full(len(loci.pos), "", dtype="U2")
-            for base, dose in zip("ACGT", dosage, strict=True):
-                genotype = np.char.add(genotype, np.take(["", base, base * 2], dose))
-            frame[f"genotype{i}"] = pd.Series(
-                genotype, index=frame.index, dtype=str
-            ).where(complete)
+            frame[f"genotype{i}"] = _genotypes(call, frame.index)
         frames.append(frame)
 
     common = pd.concat(frames)
@@ -426,34 +419,16 @@ def _segment_table(frames: list[pd.DataFrame]) -> pd.DataFrame:
     return result
 
 
-def _get_alleles(genotypes: pd.Series[str]) -> npt.NDArray[np.uint32]:
-    """Get the first two alleles of each genotype as character codes.
-
-    Comparing alleles as arrays of character codes is much faster than comparing
-    characters of genotype strings with the pandas ``.str`` accessor.
-
-    Parameters
-    ----------
-    genotypes : pandas.Series
-        genotypes (e.g., "AG", or "A" for one allele)
-
-    Returns
-    -------
-    numpy.ndarray
-        (n, 2) array of character codes, where 0 indicates no allele
-    """
-    return genotypes.fillna("").to_numpy(dtype="U2").view(np.uint32).reshape(-1, 2)
-
-
-def _no_shared_allele(
-    alleles1: npt.NDArray[np.uint32], alleles2: npt.NDArray[np.uint32]
-) -> npt.NDArray[np.bool_]:
-    """Flag genotypes that don't share an allele (character codes from `_get_alleles`)."""
-    no_shared = ~(
-        (alleles1[:, :, np.newaxis] == alleles2[:, np.newaxis, :])
-        & (alleles1[:, :, np.newaxis] != 0)
-    ).any(axis=(1, 2))
-    return cast(npt.NDArray[np.bool_], no_shared)
+def _genotypes(
+    calls: _Calls, index: pd.Index, rows: slice | _Bools = slice(None)
+) -> pd.Series[str]:
+    """Render complete genotypes in base order for the selected loci."""
+    dosage = _dosage(calls.allowed[rows])
+    complete = _complete_calls(dosage, calls.copies)
+    genotype = np.full(len(index), "", dtype="U2")
+    for base, dose in zip(_BASES, dosage, strict=True):
+        genotype = np.char.add(genotype, np.take(["", base, base * 2], dose))
+    return pd.Series(genotype, index=index, dtype=str).where(complete)
 
 
 def _is_strand_ambiguous(df: pd.DataFrame, cols: Sequence[str]) -> pd.Series[bool]:
